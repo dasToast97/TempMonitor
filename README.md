@@ -6,7 +6,8 @@ für jeden Sensor einen Verlaufsgraphen der letzten 5 Minuten zeigt.
 
 - Aktualisierung jede Sekunde
 - Farbe je nach Temperatur: grün < 50 °C, gelb < 70 °C, orange < 85 °C, rot darüber
-- Min/Max pro Sensor (Doppelklick auf eine Kachel setzt sie zurück)
+- Min/Max pro Sensor (Rechtsklick auf eine Kachel)
+- Leiste links: Seiten, Lüfterprofil mit einem Klick, Schutz-Anzeige; Strg+1 bis 5 wechselt die Seite
 - „Immer im Vordergrund“ zum Mitlaufen beim Spielen/Rendern
 - **Eingebauter Updater**: sucht beim Start nach neuen GitHub Releases, fragt nach
   („Jetzt aktualisieren“ / „Später“ / „Diese Version überspringen“) und installiert sich selbst neu
@@ -74,7 +75,19 @@ misst das Programm nur alle 2 Sekunden.
   Heruntertakten und vergleicht mit früheren Tests (z. B. vor/nach dem Entstauben).
 
 **Sicherheit (Notkühlung standardmäßig an):** Notkühlung mit einstellbaren Grenzwerten für CPU, GPU und Mainboard
-und Stillstand-Erkennung. Beim Beenden oder Absturz übernimmt immer wieder das BIOS.
+und Stillstand-Erkennung. Beim Beenden übernimmt wieder das BIOS.
+
+- Messen und Regeln laufen in eigenen Threads: Eine hängende Oberfläche, ein Laufwerk oder der Grafiktreiber hält die Lüfter nicht auf.
+- Fehlt ein Temperaturwert 6 Sekunden lang oder steht er trotz wechselnder Last still, laufen die Lüfter vorsorglich schneller.
+- Kommt 12 Sekunden lang kein Regel-Durchlauf, stellt ein Wächter alle Lüfter auf sichere Leistung (mindestens 70 %, Pumpen 100 %).
+- **Absturz-Wächter** (zweiter kleiner Prozess, abschaltbar): startet das Programm nach einem Absturz oder Hänger neu. Die Mainboard-Lüfter
+  laufen dann mit mindestens 60 % (Pumpen 100 %), bis der PC neu startet – erst dann kann das BIOS wieder übernehmen.
+
+### RGB
+
+Eigene Effekte für Mainboard (ASRock Polychrome), Nollie-Controller, Laptop-Beleuchtung und alle Geräte, die OpenRGB kennt.
+Jedes Gerät läuft in eigenem Takt und verbindet sich nach einem Aussetzer selbst neu; der Zustand steht unter RGB → Geräte.
+Protokoll: `%AppData%\TempMonitor\rgb.log`.
 
 **AMD-Grafikkarten ab RX 6000:** Die Lüfter werden über AMD Overdrive 8 gesteuert (wie das Lüfter-Tuning
 der AMD Software): Für die gewünschte Leistung werden alle 5 Kurvenpunkte auf diesen Wert gesetzt. Nur Lüfterwerte
@@ -136,6 +149,21 @@ dotnet run
 ```
 
 Lokal gebaute Versionen haben keine Update-Quelle; der Updater ist dort deaktiviert.
+
+Oberfläche mit erfundener Hardware ansehen (steuert keine echten Lüfter):
+
+```bash
+dotnet run -p:Demo=true
+```
+
+### Tests
+
+Prüft Notkühlung, Sensorausfall, Pumpen-Wächter, Kalibrierung, Smart-Automatik, OpenRGB- und LED-Verbindungen mit erfundener
+Hardware. Echte Einstellungen werden dabei nicht angefasst.
+
+```bash
+dotnet run --project tests -c Release
+```
 
 ## Lizenz
 

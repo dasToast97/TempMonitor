@@ -1,3 +1,27 @@
+## Neu in 3.0.0
+
+Komplett überarbeitet. Alle Funktionen, Einstellungen, Gruppen und gelernten Werte bleiben erhalten.
+
+**Neue Oberfläche**
+- Leiste links mit allen Seiten, **Lüfterprofil mit einem Klick** und einer Schutz-Anzeige, die sofort sagt, ob alles in Ordnung ist. Strg+1 bis 5 wechselt die Seite.
+- Lange Seiten sind in Unterreiter aufgeteilt (z. B. Lüfter → Ziele, Lautlos, Kalibrierung, Sicherheit).
+- Kacheln zeigen auf einer Leiste, wie weit ein Wert vom Bereich „warm“ und „heiß“ entfernt ist.
+
+**Lüfter: Sicherheit zuerst**
+- **Messen und Regeln laufen getrennt von der Oberfläche.** Ein hängendes Laufwerk, ein hängender Grafiktreiber oder ein Fehler im Fenster hält die Lüfter nicht mehr auf.
+- **Sensor weg oder eingefroren:** Die Lüfter laufen vorsorglich schneller statt langsamer.
+- **Notkühlung** gilt für alle Mainboard-Lüfter und Pumpen, egal was angehakt ist. Sie endet erst, wenn es 10 Sekunden lang 5 °C kühler ist. In den letzten 8 °C davor steigt die Leistung schon gleichmäßig.
+- **Absturz-Wächter:** Stürzt Toast Temperatur ab oder hängt es, startet ein kleiner zweiter Prozess es neu, und die Mainboard-Lüfter gehen sofort auf sichere Leistung (mindestens 60 %, Pumpen 100 %). Abschaltbar unter Lüfter → Sicherheit.
+- Ein Lüfter, der nicht reagiert, wird nach 1, 5, 15 und dann alle 30 Minuten erneut versucht, statt bis zum Neustart auszufallen.
+- Wirft ein einzelner Treiber beim Start einen Fehler, fehlt nur dieses Bauteil statt aller Sensoren und Lüfter.
+- Kalibrieren und Erkennen brechen ab, sobald es beim Anhalten zu warm wird.
+
+**LED-Geräte fallen nicht mehr aus**
+- Jedes Gerät hat seinen eigenen Takt: Ein langsames oder hängendes hält die anderen nicht mehr auf.
+- Nach einem USB-Aussetzer verbindet sich ein Gerät selbst neu. Unter RGB → Geräte steht bei jedem, ob es verbunden ist.
+- **OpenRGB:** Langsame Geräte und Geräte, die erst nach dem Start dazukommen, gingen bisher verloren. Jetzt werden sie erneut abgefragt. Fehlt ein bekanntes Gerät, wird OpenRGB einmal neu gestartet; stürzt OpenRGB ab, startet es wieder.
+- Mehrere gleiche Geräte (z. B. RAM-Riegel) werden auseinandergehalten.
+
 ## Neu in 2.26.0
 
 **Vorrang beim Kühlen: Hauptkühler zuerst, Gehäuse-Lüfter helfen**

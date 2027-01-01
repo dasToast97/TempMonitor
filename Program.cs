@@ -212,7 +212,7 @@ sealed class MainForm : Form
 #if DEMO
     readonly IComputer _computer = new DemoComputer();
 #else
-    readonly IComputer _computer = new Computer
+    IComputer _computer = new Computer
     {
         IsCpuEnabled = true,
         IsGpuEnabled = true,
@@ -271,7 +271,7 @@ sealed class MainForm : Form
         Font = new Font("Segoe UI", 9f);
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         Size = new Size((int)(1260 * K), (int)(880 * K));
-        MinimumSize = new Size((int)(720 * K), (int)(480 * K));
+        MinimumSize = new Size((int)(820 * K), (int)(520 * K));
         DarkMode.TitleBar(this);
 
         KeyPreview = true;
@@ -329,6 +329,9 @@ sealed class MainForm : Form
     /// Strg+1 … Strg+5: Bereiche in der Reihenfolge der Leiste
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+#if DEMO
+        if (keyData == (Keys.Control | Keys.Q)) { _exiting = true; Close(); return true; }   // Beenden ohne Infobereich, nur zum Testen
+#endif
         int i = (int)(keyData & Keys.KeyCode) - (int)Keys.D1;
         if ((keyData & Keys.Modifiers) == Keys.Control && i >= 0 && i < _rail.Items.Count)
         {
@@ -350,6 +353,22 @@ sealed class MainForm : Form
 
     void Status(string text) => _legend.Status = text;
 
+    /// Ein Treiber, der beim Öffnen einen Fehler wirft, kostet so nur seine eigene Gruppe statt aller Sensoren und Lüfter
+    static Computer OpenStepwise()
+    {
+        var c = new Computer();
+        c.Open();
+        foreach (var (name, on) in new (string, Action)[]
+        {
+            ("Mainboard", () => c.IsMotherboardEnabled = true), ("Prozessor", () => c.IsCpuEnabled = true),
+            ("Arbeitsspeicher", () => c.IsMemoryEnabled = true), ("Grafikkarte", () => c.IsGpuEnabled = true),
+            ("Controller", () => c.IsControllerEnabled = true), ("Laufwerke", () => c.IsStorageEnabled = true),
+            ("Netzwerk", () => c.IsNetworkEnabled = true), ("Netzteil", () => c.IsPsuEnabled = true), ("Akku", () => c.IsBatteryEnabled = true),
+        })
+            try { on(); } catch (Exception ex) { ErrorLog.Write("Nicht verfügbar: " + name, ex); }
+        return c;
+    }
+
     protected override async void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
@@ -368,8 +387,14 @@ sealed class MainForm : Form
 #if DEMO
                 DemoComputer.FillHistory(_history, _computer);
 #else
-                ((Computer)_computer).Open();
-                _computer.Accept(new UpdateVisitor());
+                try { ((Computer)_computer).Open(); }
+                catch (Exception ex)
+                {
+                    ErrorLog.Write("Sensoren öffnen – versuche die Bauteile einzeln", ex);
+                    _computer = OpenStepwise();
+                }
+                foreach (var hw in _computer.Hardware.ToArray())
+                    try { hw.Accept(new UpdateVisitor()); } catch (Exception ex) { ErrorLog.Write("Erstes Lesen: " + hw.Name, ex); }
 #endif
             });
             Program.Step("Sensoren gelesen");
@@ -589,7 +614,7 @@ sealed class MainForm : Form
         if (!Visible || WindowState == FormWindowState.Minimized) return;
         if (_tab == 0) { if (_page != null) _page.RefreshValues(); else _dash?.RefreshValues(); }
         else if (_tab == 1) _fanView?.RefreshValues();
-        _rail.Invalidate();
+        _rail.Sync();
     }
 
     /// RGB-Controller des Mainboards im Hintergrund suchen; gefunden -> Reiter "RGB" einblenden
@@ -749,17 +774,22 @@ sealed class MainForm : Form
         _timer.Stop();
         // Hängt beim Aufräumen ein Treiber, darf kein unsichtbarer Prozess zurückbleiben (blockiert Neustart und Update)
         new Thread(() => { Thread.Sleep(20000); Process.GetCurrentProcess().Kill(); }) { IsBackground = true, Name = "Beenden" }.Start();
+        Program.Step("Beenden – Lüfter ans BIOS");
         try { _fans?.RestoreAll(); } catch { }
         Waechter.Finish();   // erst jetzt: bis hierhin passt der Wächter noch auf
         EmergencyRestore();
+        _cleaned = true;
+        Program.Step("RGB beendet");
         try { _overlay?.Close(); } catch { }
         _tray.Visible = false;
         _tray.Dispose();
         bool idle = _loop?.Stop() ?? true;
         if (idle) try { (_computer as Computer)?.Close(); } catch { }
+        Program.Step("Beendet" + (idle ? "" : " – ein Gerät antwortet nicht mehr"));
         base.OnFormClosed(e);
     }
 
+    volatile bool _cleaned;
     volatile bool _suspended;
     long _suspendedAt;
 
@@ -791,6 +821,7 @@ sealed class MainForm : Form
     /// Lüfter sofort zurück an BIOS / Treiber geben
     public void EmergencyRestore()
     {
+        if (_cleaned) return;   // regulär beendet: nach dem Schließen der Sensoren nichts mehr schreiben
         try { _fans?.RestoreAll(); } catch { }
         try { OasisLink.Instance?.Shutdown(); } catch { }
         try { _rgb?.Shutdown(); } catch { }
@@ -1231,7 +1262,8 @@ sealed class SectionHeader : Control
 sealed class LegendBar : Control
 {
     string _status = "Sensoren werden gesucht …";
-    public string Status { get => _status; set { if (_status == value) return; _status = value; Invalidate(); } }
+    public string Status { get => _status; set { if (_status == value) return; bool same = _status.Length == value.Length; _status = value; if (same && _statusWidth > 0) Invalidate(new Rectangle(Width - _statusWidth, 1, _statusWidth, Height)); else Invalidate(); } }
+    int _statusWidth;   // gleich langer Text (nur die Uhrzeit läuft): nur dieses Stück neu zeichnen
 
     public LegendBar()
     {
@@ -1252,6 +1284,7 @@ sealed class LegendBar : Control
 
         // Der Status geht vor: die Legende zeigt nur, was daneben noch ganz hineinpasst
         int sw = Math.Min(Width - 2 * pad, Ui.TextWidth(g, _status, font) + (int)(4 * k));
+        _statusWidth = Math.Min(Width, sw + pad + (int)(8 * k));
         TextRenderer.DrawText(g, _status, font, new Rectangle(Width - pad - sw, 0, sw, Height), _status.Contains('⚠') ? Theme.Warm : Theme.Muted, f | TextFormatFlags.Right);
 
         var d = TempScales.Get("default");

@@ -42,8 +42,15 @@ sealed class RgbWorker
     /// Neuestes Bild übergeben (ein noch nicht gesendetes älteres wird ersetzt)
     public void Submit(IReadOnlyList<Color[]> frame)
     {
-        Volatile.Write(ref _next, frame);
-        _wake.Set();
+        // Unverändertes Bild (statische Farbe): einmal pro Sekunde auffrischen genügt – entlastet USB und Prozessor
+        long now = Environment.TickCount64;
+        if (State != Link.Ok || _failing || now - _lastSubmit >= 1000 || !Same(_last, frame))
+        {
+            _last = frame;
+            _lastSubmit = now;
+            Volatile.Write(ref _next, frame);
+            _wake.Set();
+        }
         // Seit 5 s im selben Aufruf: USB-Gerät hängt -> abbrechen, damit es sich neu verbinden kann
         long b = Interlocked.Read(ref _busySince);
         if (b != 0 && Environment.TickCount64 - b > 5000 && Interlocked.Exchange(ref _aborted, 1) == 0)
@@ -52,6 +59,16 @@ sealed class RgbWorker
             State = Link.Retrying;
             if (_t is IReconnect r) Task.Run(() => { try { r.Abort(); } catch { } });
         }
+    }
+
+    IReadOnlyList<Color[]>? _last;
+    long _lastSubmit;
+    volatile bool _failing;   // letztes Bild kam nicht an: gleich weiter versuchen, nicht erst nach einer Sekunde
+    static bool Same(IReadOnlyList<Color[]>? a, IReadOnlyList<Color[]> b)
+    {
+        if (a == null || a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++) if (!a[i].AsSpan().SequenceEqual(b[i])) return false;
+        return true;
     }
 
     public void Stop(int waitMs = 1500)
@@ -91,9 +108,11 @@ sealed class RgbWorker
                     State = Link.Ok;
                 }
                 fails = tries = 0;
+                _failing = false;
                 continue;
             }
             if (fails++ == 0) firstFail = last;
+            _failing = true;
             // Einzelne Aussetzer übergehen; ab 5 Fehlern oder 2 Sekunden neu verbinden
             if (fails < 5 && last - firstFail < 2000) continue;
             if (State != Link.Retrying) RgbSettings.Log($"{_t.Name}: Bilder kommen nicht an – verbinde neu");

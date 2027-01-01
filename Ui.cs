@@ -91,13 +91,16 @@ sealed class Toggle : CheckBox
     }
 }
 
-/// Zahlenfeld: dunkle Pfeile; das Mausrad ändert den Wert nur, wenn das Feld angeklickt ist –
+/// Zahlenfeld: dunkle Pfeile; das Mausrad ändert den Wert nur, wenn man das Feld vorher selbst angeklickt hat –
 /// sonst verstellte man beim Scrollen über die Seite unbemerkt Grenzwerte
 sealed class NumberBox : NumericUpDown
 {
+    bool _clicked;
+
     public NumberBox()
     {
         if (Controls.Count > 0) Controls[0].Paint += PaintArrows;
+        foreach (Control c in Controls) c.MouseDown += (_, _) => _clicked = true;
     }
 
     void PaintArrows(object? s, PaintEventArgs e)
@@ -119,11 +122,11 @@ sealed class NumberBox : NumericUpDown
         e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
     }
     protected override void OnEnter(EventArgs e) { base.OnEnter(e); Invalidate(); }
-    protected override void OnLeave(EventArgs e) { base.OnLeave(e); Invalidate(); }
+    protected override void OnLeave(EventArgs e) { base.OnLeave(e); _clicked = false; Invalidate(); }
 
     protected override void OnMouseWheel(MouseEventArgs e)
     {
-        if (ContainsFocus) { base.OnMouseWheel(e); return; }
+        if (_clicked && ContainsFocus) { base.OnMouseWheel(e); return; }
         if (e is HandledMouseEventArgs h) h.Handled = true;
         Ui.ScrollPage(this, e);
     }
@@ -174,6 +177,8 @@ sealed class DarkCombo : ComboBox
         g.DrawLines(pen, new[] { new PointF(cx - a, cy - a / 2), new PointF(cx, cy + a / 2), new PointF(cx + a, cy - a / 2) });
     }
 
+    /// Das Mausrad blättert nur in der aufgeklappten Liste. Sonst machte Scrollen über die Seite aus einem
+    /// Lüfter unbemerkt eine Pumpe oder aus „automatisch“ einen Helfer.
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         if (DroppedDown) { base.OnMouseWheel(e); return; }
@@ -613,6 +618,16 @@ sealed class SideRail : Control
     public sealed record Nav(int Id, string Text, Func<string?>? Count = null);
 
     enum Hit { None, Nav, Profile, Safety, Update, TopMost }
+
+    string _shown = "";
+    /// Jede Sekunde aufgerufen: neu gezeichnet wird nur, wenn sich wirklich etwas geändert hat
+    public void Sync()
+    {
+        string now = Fans is { } f ? $"{f.SafetyState()}|{f.Profile}|{f.Override}|{string.Join(',', Items.Select(i => i.Count?.Invoke()))}" : "";
+        if (now == _shown) return;
+        _shown = now;
+        Invalidate();
+    }
 
     readonly List<(Rectangle R, Hit Kind, int Index)> _zones = new();
     (Hit Kind, int Index) _hover;

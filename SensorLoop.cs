@@ -274,9 +274,12 @@ static class Waechter
     {
         try
         {
-            var c = new Computer { IsMotherboardEnabled = true, IsGpuEnabled = true };
+            // Mainboard zuerst und einzeln: ein Fehler im Grafiktreiber darf die Mainboard-Lüfter nicht verhindern
+            var c = new Computer();
             c.Open();
-            c.Accept(new UpdateVisitor());
+            try { c.IsMotherboardEnabled = true; } catch (Exception ex) { ErrorLog.Write("Wächter: Mainboard", ex); }
+            try { c.IsGpuEnabled = true; } catch (Exception ex) { ErrorLog.Write("Wächter: Grafikkarte", ex); }
+            foreach (var hw in c.Hardware.ToArray()) try { hw.Accept(new UpdateVisitor()); } catch { }
             int n = 0;
             foreach (var hw in c.Hardware)
             {

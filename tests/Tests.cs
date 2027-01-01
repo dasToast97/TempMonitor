@@ -47,6 +47,8 @@ static class Tests
             ("OpenRGB: gleiche Geräte bekommen feste Kennungen", RgbTests.Duplicates),
             ("OpenRGB: Verbindungsabbruch wird erkannt und überwunden", RgbTests.Drop),
             ("LED-Gerät: nach USB-Aussetzer wieder da", RgbTests.WorkerReconnects),
+            ("LED-Gerät: statische Farbe belastet USB nicht", RgbTests.StaticSaves),
+            ("Messen: hängendes Laufwerk und Grafiktreiber halten die Regelung nicht auf", OtherTests.SlowHardware),
             ("LED-Gerät: ein hängendes hält die anderen nicht auf", RgbTests.WorkerHang),
         };
 
@@ -448,9 +450,31 @@ static class OtherTests
         Tests.True(h.Mean(hw.Sensors[0], 3) == 8999, "Mittelwert");
     }
 
-    sealed class One(IHardware hw) : IComputer
+    public static void SlowHardware()
     {
-        public IList<IHardware> Hardware { get; } = new List<IHardware> { hw };
+        var gate = new ManualResetEventSlim(false);
+        int hang = 0;
+        double Slow() { if (Volatile.Read(ref hang) == 1) gate.Wait(30000); return 40; }
+        var cpu = new DemoHardware("Prozessor", HardwareType.Cpu, "cpu/0").Temp("T", 0, _ => 50);
+        var gpu = new DemoHardware("Grafikkarte", HardwareType.GpuNvidia, "gpu-nvidia/0").Temp("T", 0, _ => Slow());
+        var ssd = new DemoHardware("Laufwerk", HardwareType.Storage, "nvme/0").Temp("T", 0, _ => Slow());
+        using var loop = new SensorLoop(new One(cpu, gpu, ssd));
+        var ticks = new List<long>();
+        loop.Measured += () => { lock (ticks) ticks.Add(Environment.TickCount64); };
+        loop.Start();
+        Thread.Sleep(2500);
+        Tests.True(!loop.IsStale(gpu), "Grafikkarte antwortet noch");
+        Volatile.Write(ref hang, 1);
+        Tests.True(Tests.Within(12000, () => loop.IsStale(gpu)), "hängender Grafiktreiber muss bemerkt werden");
+        Tests.True(!loop.IsStale(cpu), "Prozessor wird weiter gelesen");
+        long gap; lock (ticks) gap = ticks.Zip(ticks.Skip(1), (a, b) => b - a).Max();
+        Tests.True(ticks.Count >= 7 && gap < 2500, $"längste Pause der Regelung: {gap} ms bei {ticks.Count} Durchläufen");
+        gate.Set();
+    }
+
+    sealed class One(params IHardware[] hw) : IComputer
+    {
+        public IList<IHardware> Hardware { get; } = hw;
         public bool IsBatteryEnabled => true; public bool IsControllerEnabled => true; public bool IsCpuEnabled => true; public bool IsGpuEnabled => true;
         public bool IsMemoryEnabled => true; public bool IsMotherboardEnabled => true; public bool IsNetworkEnabled => true; public bool IsPsuEnabled => true;
         public bool IsStorageEnabled => true; public bool IsPowerMonitorEnabled => false;
@@ -604,6 +628,16 @@ static class RgbTests
     }
 
     static readonly IReadOnlyList<Color[]> Frame = new[] { new Color[4] };
+    static int _n;
+    static IReadOnlyList<Color[]> Moving() => new[] { Enumerable.Repeat(Color.FromArgb(_n++ % 255, 0, 0), 4).ToArray() };
+
+    public static void StaticSaves()
+    {
+        var led = new Led("Ruhig"); var w = new RgbWorker(led);
+        Tests.Within(2500, () => { w.Submit(new[] { new Color[4] }); return false; });
+        True(led.Written is >= 2 and <= 6, $"{led.Written} Bilder in 2,5 s, erwartet etwa eines je Sekunde");
+        w.Stop();
+    }
 
     public static void WorkerReconnects()
     {
@@ -623,7 +657,7 @@ static class RgbTests
         var bad = new Led("Hänger") { Hang = true }; var good = new Led("Gut");
         var wb = new RgbWorker(bad); var wg = new RgbWorker(good);
         var sw = Stopwatch.StartNew();
-        True(Tests.Within(1000, () => { wb.Submit(Frame); wg.Submit(Frame); return good.Written >= 20; }), $"gutes Gerät bekam nur {good.Written} Bilder");
+        True(Tests.Within(1000, () => { wb.Submit(Moving()); wg.Submit(Moving()); return good.Written >= 20; }), $"gutes Gerät bekam nur {good.Written} Bilder");
         True(Tests.Within(9000, () => { wb.Submit(Frame); return bad.Written > 0; }), "hängendes Gerät muss abgebrochen werden und wiederkommen");
         True(bad.Aborted == 1, $"Abbrüche: {bad.Aborted}");
         wb.Stop(); wg.Stop();
