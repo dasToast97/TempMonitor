@@ -11,6 +11,25 @@ static class Program
     public static bool StartInTray { get; private set; }
 
     static MainForm? _form;
+    static readonly HashSet<string> _shown = new();
+
+    /// Vom Wächter nach einem Absturz neu gestartet
+    public static bool AfterCrash { get; private set; }
+    const string ArgRestart = "/neustart";
+
+    /// Sauber beenden und neu starten
+    public static void Restart(bool tray = false)
+    {
+        if (_form is { } f) f.RestartApp(tray);
+        else Application.Restart();
+    }
+
+    /// Neuen Prozess starten; er wartet, bis dieser hier fertig beendet ist
+    public static void StartSuccessor(bool tray)
+    {
+        string exe = Environment.ProcessPath ?? Application.ExecutablePath;
+        using var p = Process.Start(new ProcessStartInfo(exe, ArgRestart + (tray ? " /tray" : "")) { UseShellExecute = false });
+    }
 
     /// Startschritte mitschreiben (%AppData%\TempMonitor\start.log) – zeigt, wo ein Start hängen bleibt
     public static void Step(string what)
@@ -27,13 +46,18 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        // Zweiter Prozess „Wächter“: braucht weder Fenster noch die Einzel-Instanz-Sperre
+        if (Waechter.RunIfAsked(args)) return;
+
         // Fehler-Handler ganz zuerst – auch ein Absturz beim Start landet so im Fehler-Logbuch
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) =>
         {
+            // Nur die Oberfläche ist betroffen: Messen und Lüfterregelung laufen in eigenen Threads unverändert weiter.
+            // Gleiche Meldung höchstens einmal zeigen (ein Zeichenfehler käme sonst jede Sekunde wieder).
+            if (!_shown.Add(e.Exception.GetType().Name + e.Exception.Message)) return;
             ErrorLog.Write("Unbehandelter Fehler", e.Exception);
-            _form?.EmergencyRestore();
-            MessageBox.Show(e.Exception.Message + "\n\nDetails stehen im Fehler-Logbuch (Einstellungen).", "Toast Temperatur – Fehler");
+            MessageBox.Show(e.Exception.Message + "\n\nDie Lüfterregelung läuft weiter. Details stehen im Fehler-Logbuch (Einstellungen).", "Toast Temperatur – Fehler");
         };
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
@@ -57,8 +81,15 @@ static class Program
 
         // Nur eine Instanz gleichzeitig (wichtig auch für den Updater)
         using var mutex = new Mutex(true, "TempMonitor_SingleInstance", out bool first);
+        AfterCrash = args.Any(a => a.Equals(Waechter.ArgRestarted, StringComparison.OrdinalIgnoreCase));
+        if (!first && (AfterCrash || args.Any(a => a.Equals(ArgRestart, StringComparison.OrdinalIgnoreCase))))
+        {
+            // Neustart: der Vorgänger räumt noch auf (Lüfter ans BIOS, Beleuchtung)
+            try { first = mutex.WaitOne(30000); } catch (AbandonedMutexException) { first = true; }
+        }
         if (!first) { Step("läuft schon – vorhandenes Fenster öffnen"); SingleInstance.SignalFirst(); return; }
 
+        FanSession.Check();   // wurde das Programm beim letzten Mal hart beendet, während es Lüfter steuerte?
         StartInTray = args.Any(a => a.Equals("/tray", StringComparison.OrdinalIgnoreCase));
 
         ApplicationConfiguration.Initialize();
@@ -119,15 +150,18 @@ static class Dpi
 // ---------------------------------------------------------------------------
 static class Theme
 {
-    public static readonly Color Background = Color.FromArgb(15, 17, 21);
-    public static readonly Color Header     = Color.FromArgb(22, 25, 31);
-    public static readonly Color Card       = Color.FromArgb(27, 31, 39);
-    public static readonly Color CardHero   = Color.FromArgb(31, 36, 46);
-    public static readonly Color Border     = Color.FromArgb(46, 52, 64);
-    public static readonly Color Grid       = Color.FromArgb(42, 48, 60);
-    public static readonly Color Text       = Color.FromArgb(236, 239, 244);
-    public static readonly Color Muted      = Color.FromArgb(142, 152, 168);
-    public static readonly Color Accent     = Color.FromArgb(96, 165, 250);
+    public static readonly Color Background = Color.FromArgb(19, 18, 17);
+    public static readonly Color Header     = Color.FromArgb(26, 24, 22);
+    public static readonly Color Card       = Color.FromArgb(31, 29, 26);
+    public static readonly Color CardHero   = Color.FromArgb(41, 38, 34);
+    public static readonly Color Border     = Color.FromArgb(56, 52, 46);
+    public static readonly Color Grid       = Color.FromArgb(52, 48, 42);
+    public static readonly Color Text       = Color.FromArgb(244, 239, 231);
+    public static readonly Color Muted      = Color.FromArgb(166, 158, 146);
+    public static readonly Color Accent     = Color.FromArgb(236, 210, 166);
+
+    /// Schrift auf der Akzentfarbe
+    public static readonly Color AccentInk  = Color.FromArgb(34, 26, 15);
 
     // Temperatur-Farben (in den Einstellungen änderbar)
     public static Color Cool => TempScales.Color(0);   // grün
@@ -171,40 +205,14 @@ sealed class UpdateVisitor : IVisitor
 }
 
 // ---------------------------------------------------------------------------
-// Sparmodus: langsame Bauteile (Laufwerke, Netzwerk, RAM) seltener abfragen,
-// im Hintergrund ohne aktive Lüftersteuerung alles nur alle 2 Sekunden
-// ---------------------------------------------------------------------------
-sealed class SmartUpdater
-{
-    readonly UpdateVisitor _visitor = new();
-    readonly Dictionary<IHardware, DateTime> _last = new();
-
-    static bool Slow(HardwareType t) =>
-        t is HardwareType.Storage or HardwareType.Network or HardwareType.Memory
-        || t.ToString() is "Battery" or "Psu";
-
-    public void Update(IComputer computer, bool hidden, bool needFast)
-    {
-        var now = DateTime.Now;
-        bool save = AppSettings.Instance.PowerSave;
-        foreach (var hw in computer.Hardware)
-        {
-            double every = !save ? 1
-                         : Slow(hw.HardwareType) ? (hidden ? 10 : 3)
-                         : hidden && !needFast ? 2 : 1;
-            if (_last.TryGetValue(hw, out var t) && (now - t).TotalSeconds < every - 0.2) continue;
-            _last[hw] = now;
-            hw.Accept(_visitor);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Hauptfenster
 // ---------------------------------------------------------------------------
 sealed class MainForm : Form
 {
-    readonly Computer _computer = new()
+#if DEMO
+    readonly IComputer _computer = new DemoComputer();
+#else
+    readonly IComputer _computer = new Computer
     {
         IsCpuEnabled = true,
         IsGpuEnabled = true,
@@ -216,21 +224,23 @@ sealed class MainForm : Form
         IsPsuEnabled = true,
         IsBatteryEnabled = true,
     };
+#endif
 
-    readonly UpdateVisitor _visitor = new();
-    readonly SmartUpdater _updater = new();
-    readonly Panel _tempArea;
+    SensorLoop? _loop;
+    readonly Panel _content;
+    readonly SideRail _rail;
+    PageFrame? _dashFrame, _pageFrame, _fanFrame, _setFrame, _anaFrame, _rgbFrame;
     readonly HistoryStore _history = new();
     DashboardView? _dash;
     ComponentPage? _page;
-    readonly Label _status;
+    readonly LegendBar _legend;
     readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
-    bool _busy;
+    int _uiQueued;
+    int _tab;
 
     FanController? _fans;
     FanView? _fanView;
     readonly NotifyIcon _tray;
-    readonly TabButton _tempTab, _fanTab, _setTab, _anaTab, _rgbTab;
     RgbView? _rgbView;
     RgbService? _rgb;
     SettingsView? _settingsView;
@@ -261,115 +271,44 @@ sealed class MainForm : Form
         Font = new Font("Segoe UI", 9f);
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         Size = new Size((int)(1260 * K), (int)(880 * K));
-        MinimumSize = new Size((int)(520 * K), (int)(360 * K));
+        MinimumSize = new Size((int)(720 * K), (int)(480 * K));
         DarkMode.TitleBar(this);
 
-        // ---------- Kopfzeile ----------
-        var top = new Panel
-        {
-            Dock = DockStyle.Top,
-            Height = (int)(56 * K),
-            BackColor = Theme.Header,
-            Padding = new Padding((int)(18 * K), (int)(10 * K), (int)(18 * K), (int)(10 * K)),
-        };
-        var title = new Label
-        {
-            Text = "🌡  Toast Temperatur",
-            Font = new Font("Segoe UI Semibold", 14f),
-            ForeColor = Theme.Text,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft,
-        };
-        var version = new Label
-        {
-            Text = $"v{Updater.CurrentVersion.ToString(3)}",
-            ForeColor = Theme.Muted,
-            Dock = DockStyle.Right,
-            Width = (int)(60 * K),
-            TextAlign = ContentAlignment.MiddleRight,
-        };
-        var onTop = new CheckBox
-        {
-            Text = "Immer im Vordergrund",
-            ForeColor = Theme.Muted,
-            Dock = DockStyle.Right,
-            Width = (int)(175 * K),
-            TextAlign = ContentAlignment.MiddleRight,
-            CheckAlign = ContentAlignment.MiddleRight,
-        };
-        onTop.CheckedChanged += (_, _) => TopMost = onTop.Checked;
+        KeyPreview = true;
 
-        var updateBtn = new Button
+        // ---------- Leiste links ----------
+        _rail = new SideRail { Dock = DockStyle.Left, Width = (int)(216 * K) };
+        try { _rail.Logo = Icon != null ? new Icon(Icon, 64, 64).ToBitmap() : null; } catch { }
+        _rail.Items.Add(new(0, "Übersicht"));
+        _rail.Items.Add(new(1, "Lüfter", () => _fans is { Channels.Count: > 0 } f ? f.Channels.Count.ToString() : null));
+        _rail.Items.Add(new(3, "Analyse"));
+        _rail.Items.Add(new(2, "Einstellungen"));
+        _rail.Navigate += tab => { ShowTab(tab); if (tab == 0) ShowDashboard(); };
+        _rail.Profile += p => { _fanView?.SelectProfile(p); _rail.Invalidate(); };
+        _rail.Safety += () => { ShowTab(1); _fanView?.ShowTab("Sicherheit"); };
+        _rail.TopMostChanged += on => TopMost = on;
+        _rail.CheckUpdate += async () =>
         {
-            Text = "⟳  Nach Updates suchen",
-            Dock = DockStyle.Right,
-            Width = (int)(180 * K),
-            FlatStyle = FlatStyle.Flat,
-            ForeColor = Theme.Text,
-            BackColor = Theme.Card,
-            Cursor = Cursors.Hand,
-        };
-        updateBtn.FlatAppearance.BorderColor = Theme.Border;
-        updateBtn.FlatAppearance.MouseOverBackColor = Theme.CardHero;
-        updateBtn.Click += async (_, _) =>
-        {
-            updateBtn.Enabled = false;
+            if (_updateBusy) return;
+            _updateBusy = true;
+            _rail.UpdateText = "Suche …"; _rail.Invalidate();
             try { await Updater.CheckAsync(this, manual: true); }
-            finally { updateBtn.Enabled = true; }
+            finally { _updateBusy = false; _rail.UpdateText = "Nach Updates suchen"; _rail.Invalidate(); }
         };
-
-        var spacer = new Panel { Dock = DockStyle.Right, Width = (int)(14 * K) };
-
-        top.Controls.Add(title);         // Fill zuerst
-        top.Controls.Add(version);
-        top.Controls.Add(onTop);
-        top.Controls.Add(spacer);
-        top.Controls.Add(updateBtn);
 
         // ---------- Fußzeile mit Legende ----------
-        var bottom = new LegendBar { Dock = DockStyle.Bottom, Height = (int)(30 * K) };
-        _status = bottom.StatusLabel;
+        _legend = new LegendBar { Dock = DockStyle.Bottom, Height = (int)(32 * K) };
 
         // ---------- Inhalt ----------
-        _tempArea = new Panel
+        _content = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Background };
+        _content.Controls.Add(new Label
         {
-            Dock = DockStyle.Fill,
-            BackColor = Theme.Background,
-        };
-
-        var loading = new Label
-        {
-            Text = "Sensoren werden gesucht … (das dauert beim ersten Start ein paar Sekunden)",
+            Text = "Sensoren werden gesucht …\nDas dauert beim ersten Start ein paar Sekunden.",
             ForeColor = Theme.Muted,
-            AutoSize = true,
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleCenter,
             Font = new Font("Segoe UI", 11f),
-            Margin = new Padding((int)(10 * K), (int)(20 * K), 0, 0),
-        };
-        _tempArea.Controls.Add(loading);
-
-        // ---------- Reiter ----------
-        var nav = new Panel
-        {
-            Dock = DockStyle.Top,
-            Height = (int)(44 * K),
-            BackColor = Theme.Header,
-            Padding = new Padding((int)(14 * K), 0, 0, 0),
-        };
-        _setTab = new TabButton("Einstellungen") { Dock = DockStyle.Left, Width = (int)(150 * K) };
-        _fanTab = new TabButton("Lüfter") { Dock = DockStyle.Left, Width = (int)(130 * K) };
-        _anaTab = new TabButton("Analyse") { Dock = DockStyle.Left, Width = (int)(130 * K) };
-        _rgbTab = new TabButton("RGB") { Dock = DockStyle.Left, Width = (int)(100 * K), Visible = false };
-        _tempTab = new TabButton("Übersicht") { Dock = DockStyle.Left, Width = (int)(140 * K), Selected = true };
-        _tempTab.Click += (_, _) => { ShowTab(0); ShowDashboard(); };
-        _fanTab.Click += (_, _) => ShowTab(1);
-        _setTab.Click += (_, _) => ShowTab(2);
-        _anaTab.Click += (_, _) => ShowTab(3);
-        _rgbTab.Click += (_, _) => ShowTab(4);
-        nav.Controls.Add(_setTab);   // Dock Left: zuletzt hinzugefügt steht ganz links
-        nav.Controls.Add(_rgbTab);
-        nav.Controls.Add(_anaTab);
-        nav.Controls.Add(_fanTab);
-        nav.Controls.Add(_tempTab);
+        });
 
         // ---------- Symbol im Infobereich ----------
         _tray = new NotifyIcon
@@ -380,11 +319,36 @@ sealed class MainForm : Form
         };
         _tray.DoubleClick += (_, _) => RestoreFromTray();
 
-        Controls.Add(_tempArea);
-        Controls.Add(bottom);
-        Controls.Add(nav);
-        Controls.Add(top);
+        Controls.Add(_content);   // Fill zuerst
+        Controls.Add(_legend);
+        Controls.Add(_rail);
     }
+
+    bool _updateBusy;
+
+    /// Strg+1 … Strg+5: Bereiche in der Reihenfolge der Leiste
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        int i = (int)(keyData & Keys.KeyCode) - (int)Keys.D1;
+        if ((keyData & Keys.Modifiers) == Keys.Control && i >= 0 && i < _rail.Items.Count)
+        {
+            int tab = _rail.Items[i].Id;
+            ShowTab(tab);
+            if (tab == 0) ShowDashboard();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    /// Seite in den Inhaltsbereich einhängen
+    PageFrame AddPage(string title, PagePanel page)
+    {
+        var f = new PageFrame(title, page);
+        _content.Controls.Add(f);
+        return f;
+    }
+
+    void Status(string text) => _legend.Status = text;
 
     protected override async void OnLoad(EventArgs e)
     {
@@ -401,15 +365,19 @@ sealed class MainForm : Form
             Program.Step("Sensoren öffnen");
             await Task.Run(() =>
             {
-                _computer.Open();
-                _computer.Accept(_visitor);
+#if DEMO
+                DemoComputer.FillHistory(_history, _computer);
+#else
+                ((Computer)_computer).Open();
+                _computer.Accept(new UpdateVisitor());
+#endif
             });
             Program.Step("Sensoren gelesen");
         }
         catch (Exception ex)
         {
             ErrorLog.Write("Sensoren öffnen", ex);
-            _status.Text = "Fehler: " + ex.Message;
+            Status("Fehler: " + ex.Message);
             return;
         }
 
@@ -461,8 +429,13 @@ sealed class MainForm : Form
         {
             ErrorLog.Write("Lüfter suchen", ex);
             _fans = null;
-            _status.Text = "Lüftersteuerung nicht verfügbar: " + ex.Message;
+            Status("Lüftersteuerung nicht verfügbar: " + ex.Message);
         }
+
+        // Ab hier wird gemessen und geregelt – unabhängig davon, wie lange die Oberfläche noch braucht
+        _history.Record(_computer);
+        _keys = KeySensors.From(_computer);
+        StartLoop();
 
         Program.Step("Übersicht aufbauen");
         BuildUi();
@@ -472,26 +445,24 @@ sealed class MainForm : Form
         try
         {
             if (_fans == null) throw new InvalidOperationException("keine Lüfter");
-            _fanView = new FanView(_fans) { Dock = DockStyle.Fill, Visible = false };
-            _fanView.ProfileChanged += UpdateTrayMenu;
-            Controls.Add(_fanView);
-            _fanView.BringToFront();
-            _fanTab.Text = _fans.Channels.Count > 0 ? $"Lüfter ({_fans.Channels.Count})" : "Lüfter";
+            _fanView = new FanView(_fans);
+            _fanView.ProfileChanged += () => { UpdateTrayMenu(); _rail.Invalidate(); };
+            _fanFrame = AddPage("Lüfter", _fanView);
+            _rail.Fans = _fans;
         }
         catch (Exception ex)
         {
             ErrorLog.Write("Lüfter-Reiter", ex);
             _fanView = null;
-            _status.Text = "Lüfter-Reiter nicht verfügbar: " + ex.Message;
+            Status("Lüfter-Reiter nicht verfügbar: " + ex.Message);
         }
         Program.Step("Einstellungen aufbauen");
         if (_fans is { } fc)
             SettingsView.Extend += v => AutomationSettings.Build(v, fc, _auto);
         try
         {
-            _settingsView = new SettingsView(ApplyOverlay, RestartApp) { Dock = DockStyle.Fill, Visible = false };
-            Controls.Add(_settingsView);
-            _settingsView.BringToFront();
+            _settingsView = new SettingsView(ApplyOverlay, RestartApp);
+            _setFrame = AddPage("Einstellungen", _settingsView);
         }
         catch (Exception ex)
         {
@@ -501,9 +472,8 @@ sealed class MainForm : Form
         Program.Step("Analyse aufbauen");
         try
         {
-            _analysis = new AnalysisView(_computer, () => _keys, _fans) { Dock = DockStyle.Fill, Visible = false };
-            Controls.Add(_analysis);
-            _analysis.BringToFront();
+            _analysis = new AnalysisView(_computer, () => _keys, _fans);
+            _anaFrame = AddPage("Analyse", _analysis);
         }
         catch (Exception ex)
         {
@@ -517,8 +487,12 @@ sealed class MainForm : Form
         Program.Step("Bereit");
         SingleInstance.Listen(() => { try { BeginInvoke(RestoreFromTray); } catch { } });
 
-        _timer.Tick += async (_, _) => await RefreshAsync();
+        _uiReady = true;
+        _timer.Tick += (_, _) => Heartbeat();
         _timer.Start();
+        if (Program.AfterCrash)
+            _tray.ShowBalloonTip(10000, "Toast Temperatur wurde neu gestartet",
+                "Das Programm war unerwartet beendet oder hing. Die Lüfter liefen zur Sicherheit schneller, jetzt wird wieder normal geregelt.", ToolTipIcon.Warning);
 
         // Beim Start still nach Updates suchen (fragt nur, wenn es eine neue Version gibt)
         await Updater.CheckAsync(this, manual: false);
@@ -591,28 +565,31 @@ sealed class MainForm : Form
     // ---------------------------------------------------------------------
     // Reiter, Infobereich (Tray), Beenden
     // ---------------------------------------------------------------------
-    /// 0 = Übersicht, 1 = Lüfter, 2 = Einstellungen
+    /// 0 = Übersicht, 1 = Lüfter, 2 = Einstellungen, 3 = Analyse, 4 = RGB
     void ShowTab(int tab)
     {
-        if (tab == 1 && _fanView == null) tab = 0;
-        if (tab == 2 && _settingsView == null) tab = 0;
-        if (tab == 3 && _analysis == null) tab = 0;
-        if (tab == 4 && _rgbView == null) tab = 0;
-        _rgbTab.Selected = tab == 4;
-        if (_rgbView != null) _rgbView.Visible = tab == 4;
-        _tempTab.Selected = tab == 0;
-        _fanTab.Selected = tab == 1;
-        _setTab.Selected = tab == 2;
-        _anaTab.Selected = tab == 3;
-        _tempArea.Visible = tab == 0;
-        if (_fanView != null) _fanView.Visible = tab == 1;
-        if (_settingsView != null) _settingsView.Visible = tab == 2;
-        if (_analysis != null)
-        {
-            _analysis.Visible = tab == 3;
-            if (tab == 3) _analysis.Activate();
-        }
-        if (tab == 1) _fanView?.RefreshValues();
+        PageFrame? Frame(int t) => t switch { 1 => _fanFrame, 2 => _setFrame, 3 => _anaFrame, 4 => _rgbFrame, _ => _pageFrame ?? _dashFrame };
+        if (Frame(tab) == null) tab = 0;
+        _tab = tab;
+        _rail.Selected = tab;
+        _rail.Invalidate();
+        var show = Frame(tab);
+        if (show == null) return;
+        show.Visible = true;
+        show.BringToFront();
+        foreach (Control c in _content.Controls) if (c != show) c.Visible = false;
+        show.Page.Focus();   // Mausrad und Bild-auf/ab wirken sofort auf die Seite
+        if (tab == 3) _analysis?.Activate();
+        RefreshPage();
+    }
+
+    /// Werte der sichtbaren Seite neu zeichnen
+    void RefreshPage()
+    {
+        if (!Visible || WindowState == FormWindowState.Minimized) return;
+        if (_tab == 0) { if (_page != null) _page.RefreshValues(); else _dash?.RefreshValues(); }
+        else if (_tab == 1) _fanView?.RefreshValues();
+        _rail.Invalidate();
     }
 
     /// RGB-Controller des Mainboards im Hintergrund suchen; gefunden -> Reiter "RGB" einblenden
@@ -636,10 +613,10 @@ sealed class MainForm : Form
                             bool any;
                             lock (svc.Targets) any = svc.Targets.Count > 0;
                             if (!any || _rgbView != null) return;
-                            _rgbView = new RgbView(svc) { Dock = DockStyle.Fill, Visible = false };
-                            Controls.Add(_rgbView);
-                            _rgbView.BringToFront();
-                            _rgbTab.Visible = true;
+                            _rgbView = new RgbView(svc);
+                            _rgbFrame = AddPage("RGB", _rgbView);
+                            _rail.Items.Insert(Math.Min(3, _rail.Items.Count), new(4, "RGB"));
+                            _rail.Invalidate();
                         }
                         catch (Exception ex) { ErrorLog.Write("RGB", ex); }
                     });
@@ -770,15 +747,21 @@ sealed class MainForm : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         _timer.Stop();
+        // Hängt beim Aufräumen ein Treiber, darf kein unsichtbarer Prozess zurückbleiben (blockiert Neustart und Update)
+        new Thread(() => { Thread.Sleep(20000); Process.GetCurrentProcess().Kill(); }) { IsBackground = true, Name = "Beenden" }.Start();
+        try { _fans?.RestoreAll(); } catch { }
+        Waechter.Finish();   // erst jetzt: bis hierhin passt der Wächter noch auf
         EmergencyRestore();
         try { _overlay?.Close(); } catch { }
         _tray.Visible = false;
         _tray.Dispose();
-        try { _computer.Close(); } catch { }
+        bool idle = _loop?.Stop() ?? true;
+        if (idle) try { (_computer as Computer)?.Close(); } catch { }
         base.OnFormClosed(e);
     }
 
-    bool _suspended;
+    volatile bool _suspended;
+    long _suspendedAt;
 
     /// Energiesparmodus: vorher alle Lüfter ans BIOS geben (falls einer gerade steht, läuft er nach dem Aufwachen sicher an);
     /// nach dem Aufwachen Toast Temperatur sauber neu starten – Sensoren, USB-Geräte und OpenRGB sind danach oft „neu“
@@ -789,6 +772,7 @@ sealed class MainForm : Form
             if (e.Mode == Microsoft.Win32.PowerModes.Suspend)
             {
                 Program.Step("Energiesparmodus – Lüfter ans BIOS");
+                _suspendedAt = Environment.TickCount64;
                 _suspended = true;
                 _fans?.RestoreAll();
                 OpenRgbManager.Stop();
@@ -834,7 +818,7 @@ sealed class MainForm : Form
                     BeginInvoke(() =>
                     {
                         _fanView?.Rebuild();
-                        _fanTab.Text = fans.Channels.Count > 0 ? $"Lüfter ({fans.Channels.Count})" : "Lüfter";
+                        _rail.Invalidate();
                         SetupLogger();
                         _tray.ShowBalloonTip(4000, "Toast Temperatur", "XMG Oasis gefunden – Lüfter und Pumpe stehen jetzt im Reiter Lüfter.", ToolTipIcon.Info);
                     });
@@ -938,9 +922,6 @@ sealed class MainForm : Form
     // ---------------------------------------------------------------------
     void BuildUi()
     {
-        _history.Record(_computer);
-        _keys = KeySensors.From(_computer);
-
         // Tray-Tooltip: CPU / GPU / Mainboard
         _heroes.Clear();
         foreach (var hw in _computer.Hardware.OrderBy(h => Order(h.HardwareType)))
@@ -957,16 +938,16 @@ sealed class MainForm : Form
                 _heroes.Add((shortName, PickMain(hw, temps)));
         }
 
-        _tempArea.SuspendLayout();
-        foreach (var c in _tempArea.Controls.Cast<Control>().ToList()) c.Dispose();
-        _tempArea.Controls.Clear();
-        _dash = new DashboardView(_computer, _history, OpenPage, CreateBanner) { Dock = DockStyle.Fill };
+        _content.SuspendLayout();
+        foreach (var c in _content.Controls.OfType<Label>().ToList()) c.Dispose();   // „Sensoren werden gesucht …“
+        _dash = new DashboardView(_computer, _history, OpenPage, CreateBanner);
         _dash.OpenFans = () => BeginInvoke(() => ShowTab(1));
-        _tempArea.Controls.Add(_dash);
-        _tempArea.ResumeLayout();
+        _dashFrame = AddPage("Übersicht", _dash);
+        _content.ResumeLayout();
+        ShowTab(0);
 
         int total = _computer.Hardware.Sum(h => AllSensors(h).Count(s => s.Value.HasValue));
-        _status.Text = $"{total} Werte gefunden";
+        Status($"{total} Werte gefunden");
     }
 
     /// Gelber Hinweis, wenn der Treiber für CPU/Mainboard fehlt (sonst null)
@@ -992,23 +973,21 @@ sealed class MainForm : Form
     {
         BeginInvoke(() =>
         {
+            var old = _pageFrame;
+            _page = new ComponentPage(_computer, hw, _history, ShowDashboard, PinSensor);
+            _pageFrame = AddPage(Hw.Category(hw), _page);
             ShowTab(0);
-            _tempArea.SuspendLayout();
-            _page?.Dispose();
-            _page = new ComponentPage(_computer, hw, _history, ShowDashboard, PinSensor) { Dock = DockStyle.Fill };
-            _tempArea.Controls.Add(_page);
-            _page.BringToFront();
-            if (_dash != null) _dash.Visible = false;
-            _tempArea.ResumeLayout();
+            old?.Dispose();
         });
     }
 
     void ShowDashboard()
     {
-        if (_page == null) return;
-        _page.Dispose();
+        if (_pageFrame is not { } old) return;
         _page = null;
-        if (_dash != null) { _dash.Visible = true; _dash.RefreshValues(); }
+        _pageFrame = null;
+        ShowTab(0);
+        BeginInvoke(old.Dispose);   // der Zurück-Knopf gehört zur Seite: erst nach seinem Klick entfernen
     }
 
     void PinSensor(ISensor s)
@@ -1018,9 +997,10 @@ sealed class MainForm : Form
     }
 
     /// Spalten der Aufzeichnung: alle Temperaturen, die Hauptauslastungen und die Lüfter
-    void SetupLogger()
+    void SetupLogger() => _logger.Setup(FillLogger);
+
+    void FillLogger()
     {
-        _logger.Clear();
         var keys = new Dictionary<string, string>();
         void Key(ISensor sensor, string header)
         {
@@ -1076,49 +1056,74 @@ sealed class MainForm : Form
     /// Programm neu starten (z. B. nach Treiber-Installation)
     void RestartApp() => RestartApp(tray: false);
 
-    void RestartApp(bool tray)
+    public void RestartApp(bool tray)
     {
-        string exe = Environment.ProcessPath ?? Application.ExecutablePath;
-        Process.Start(new ProcessStartInfo
-        {
-            FileName = "cmd.exe",
-            Arguments = $"/c timeout /t 2 /nobreak >nul & start \"\" \"{exe}\"{(tray ? " /tray" : "")}",
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            WindowStyle = ProcessWindowStyle.Hidden,
-        });
+        Program.StartSuccessor(tray);
         _exiting = true;
         Close();
     }
 
-    async Task RefreshAsync()
+    // ---------------------------------------------------------------------
+    // Messen, Regeln, Aufzeichnen: im Mess-Thread. Die Oberfläche schaut nur zu.
+    // ---------------------------------------------------------------------
+    volatile bool _uiReady;
+
+    void StartLoop()
     {
-        if (_busy || _suspended) return;
-        _busy = true;
+        var fans = _fans;
+        _loop = new SensorLoop(_computer) { NeedFast = true };
+        if (fans != null) fans.IsStale = _loop.IsStale;
+        _loop.Measured += () =>
+        {
+            // Energiesparmodus angekündigt, aber der PC ist gar nicht eingeschlafen (oder Windows meldet das Aufwachen nicht):
+            // nach 2 Minuten wieder selbst regeln
+            if (_suspended && Environment.TickCount64 - _suspendedAt > 120_000)
+            {
+                _suspended = false;
+                ErrorLog.Write("Energiesparmodus ohne Aufwachen – Lüfterregelung läuft wieder");
+                fans?.Resume();
+                if (RgbSettingsAuto) _rgb?.StartOpenRgb();
+            }
+            fans?.Tick();
+            _history.Record(_computer);
+            _logger.Tick();
+        };
+        _loop.Alive += Waechter.Pulse;
+        _loop.Ticked += () =>
+        {
+            // höchstens ein Auftrag in der Warteschlange: eine beschäftigte Oberfläche staut nichts auf
+            if (!_uiReady || Interlocked.Exchange(ref _uiQueued, 1) == 1) return;
+            try { BeginInvoke(() => { Interlocked.Exchange(ref _uiQueued, 0); UiTick(); }); }
+            catch { Interlocked.Exchange(ref _uiQueued, 0); }
+        };
+        _loop.Start();
+        if (fans != null) Waechter.Start(fans);
+    }
+
+    bool RgbSettingsAuto => _rgb is { Settings.OpenRgbAuto: true, Custom: true };
+
+    /// Jede Sekunde, auch wenn keine Messung ankommt
+    void Heartbeat()
+    {
+        if (_loop is not { } loop) return;
+        loop.Hidden = !Visible || WindowState == FormWindowState.Minimized;
+        loop.NeedFast = _fans is { Channels.Count: > 0 } f && (f.Profile != FanProfile.Bios || f.Calibrating)
+                        || (_analysis?.TestRunning ?? false) || AppSettings.Instance.OverlayEnabled;
+        if (_fans is { Channels.Count: > 0, Released: false } x && x.SecondsSinceTick is > 5 and var s)
+        {
+            Status($"⚠ Seit {s:0} s keine Messung – ein Sensor antwortet nicht");
+            _rail.Invalidate();
+        }
+    }
+
+    void UiTick()
+    {
+        if (_suspended || _exiting || IsDisposed) return;
         try
         {
             var fans = _fans;
-            bool hidden = !Visible || WindowState == FormWindowState.Minimized;
-            bool needFast = (fans != null && fans.Channels.Count > 0 && (fans.Profile != FanProfile.Bios || fans.Calibrating))
-                            || (_analysis?.TestRunning ?? false) || AppSettings.Instance.OverlayEnabled;
-            await Task.Run(() =>
-            {
-                _updater.Update(_computer, hidden, needFast);
-                fans?.Tick();
-                _history.Record(_computer);
-                _logger.Tick();
-            });
-
-            // Nur zeichnen, wenn man es sieht – der Verlauf läuft immer weiter
-            if (Visible && WindowState != FormWindowState.Minimized)
-            {
-                if (_tempArea.Visible)
-                {
-                    if (_page != null) _page.RefreshValues();
-                    else _dash?.RefreshValues();
-                }
-                if (_fanView is { Visible: true }) _fanView.RefreshValues();
-            }
+            // Nur zeichnen, wenn man es sieht – Messen und Regeln laufen immer weiter
+            RefreshPage();
 
             // Automatischer Profilwechsel (Spiele / Zeitplan)
             if (fans is { Channels.Count: > 0 })
@@ -1136,9 +1141,9 @@ sealed class MainForm : Form
             }
 
             string prof = fans != null && fans.Channels.Count > 0
-                ? $" · Lüfter: {Profiles.Get(fans.Profile).Title}{(fans.Override != null ? " (automatisch)" : "")}" : "";
-            string rec = _logger.Enabled ? (_logger.LastError != null ? " · ⚠ Aufzeichnung: " + _logger.LastError : " · ● Aufzeichnung") : "";
-            _status.Text = $"Live · {DateTime.Now:HH:mm:ss}{prof}{rec}";
+                ? $"  ·  Lüfter: {Profiles.Get(fans.Profile).Title}{(fans.Override != null ? " (automatisch)" : "")}" : "";
+            string rec = _logger.Enabled ? (_logger.LastError != null ? "  ·  ⚠ Aufzeichnung: " + _logger.LastError : "  ·  Aufzeichnung läuft") : "";
+            Status($"Live {DateTime.Now:HH:mm:ss}{prof}{rec}");
 
             // Warnungen, Temperatur im Symbol, Overlay
             if (_keys != null)
@@ -1157,26 +1162,31 @@ sealed class MainForm : Form
                 catch { }
             }
             if (_overlay is { IsDisposed: false }) _overlay.Invalidate();
-            try { _rgb?.TickTemperature(); } catch (Exception rex) { ErrorLog.Write("RGB", rex); }
-            try { _analysis?.Tick(_analysis.Visible && Visible && WindowState != FormWindowState.Minimized); }
+            if (_rgb is { } rgb && Interlocked.Exchange(ref _rgbBusy, 1) == 0)
+                // spricht mit USB-Geräten: nicht im Fenster-Thread
+                Task.Run(() =>
+                {
+                    try { rgb.TickTemperature(); } catch (Exception rex) { ErrorLog.Write("RGB", rex); }
+                    finally { Interlocked.Exchange(ref _rgbBusy, 0); }
+                });
+            try { _analysis?.Tick(_tab == 3 && Visible && WindowState != FormWindowState.Minimized); }
             catch (Exception tex) { ErrorLog.Write("Kühlungs-Test", tex); }
 
             // Tooltip im Infobereich: wichtigste Temperaturen
             string tip = string.Join("  ", _heroes.Select(h => $"{h.Short} {h.Sensor.Value:0}°"));
             tip = string.IsNullOrEmpty(tip) ? "Toast Temperatur" : tip;
-            try { _tray.Text = tip.Length > 63 ? tip[..63] : tip; } catch { }
+            tip = tip.Length > 63 ? tip[..63] : tip;
+            try { if (_tray.Text != tip) _tray.Text = tip; } catch { }
         }
         catch (Exception ex)
         {
-            _status.Text = "Fehler: " + ex.Message;
+            Status("Fehler: " + ex.Message);
             if (ex.Message != _lastError) ErrorLog.Write("Aktualisierung", ex);   // gleiche Meldung nur einmal
             _lastError = ex.Message;
         }
-        finally
-        {
-            _busy = false;
-        }
     }
+
+    int _rgbBusy;
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,90 +1226,50 @@ sealed class SectionHeader : Control
 }
 
 // ---------------------------------------------------------------------------
-// Reiter oben ("Temperaturen" / "Lüfter")
-// ---------------------------------------------------------------------------
-sealed class TabButton : Control
-{
-    Font TabFont => Dpi.F("Segoe UI Semibold", 10.5f, this);
-    bool _selected, _hover;
-    public bool Selected { get => _selected; set { _selected = value; Invalidate(); } }
-
-    public TabButton(string text)
-    {
-        Text = text;
-        Cursor = Cursors.Hand;
-        BackColor = Theme.Header;
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
-                 ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-    }
-
-    protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
-    protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
-    protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics;
-        float k = Dpi.K(this);
-        g.Clear(Theme.Header);
-        var col = _selected ? Theme.Text : _hover ? Theme.Text : Theme.Muted;
-        TextRenderer.DrawText(g, Text, TabFont, new Rectangle(0, 0, Width, Height - (int)(3 * k)), col,
-            TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-        if (_selected)
-        {
-            using var b = new SolidBrush(Theme.Accent);
-            g.FillRectangle(b, (int)(12 * k), Height - (int)(3 * k), Width - (int)(24 * k), (int)(3 * k));
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Fußzeile: Farblegende links, Status rechts
 // ---------------------------------------------------------------------------
-sealed class LegendBar : Panel
+sealed class LegendBar : Control
 {
-    public readonly Label StatusLabel;
+    string _status = "Sensoren werden gesucht …";
+    public string Status { get => _status; set { if (_status == value) return; _status = value; Invalidate(); } }
 
     public LegendBar()
     {
-        BackColor = Theme.Header;
-        DoubleBuffered = true;
-        StatusLabel = new Label
-        {
-            Dock = DockStyle.Right,
-            AutoSize = false,
-            Width = 320,
-            ForeColor = Theme.Muted,
-            TextAlign = ContentAlignment.MiddleRight,
-            Padding = new Padding(0, 0, 14, 0),
-            Text = "Sensoren werden gesucht …",
-        };
-        Controls.Add(StatusLabel);
+        BackColor = Theme.Background;
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        base.OnPaint(e);
         var g = e.Graphics;
         float k = Dpi.K(this);
+        g.Clear(BackColor);
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        int x = (int)(16 * k);
-        int d = (int)(10 * k);
+        using (var line = new Pen(Theme.Border)) g.DrawLine(line, 0, 0, Width, 0);
+        var font = Dpi.F("Segoe UI", 8.5f, this);
+        const TextFormatFlags f = TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
+        int pad = (int)(18 * k);
+
+        // Der Status geht vor: die Legende zeigt nur, was daneben noch ganz hineinpasst
+        int sw = Math.Min(Width - 2 * pad, Ui.TextWidth(g, _status, font) + (int)(4 * k));
+        TextRenderer.DrawText(g, _status, font, new Rectangle(Width - pad - sw, 0, sw, Height), _status.Contains('⚠') ? Theme.Warm : Theme.Muted, f | TextFormatFlags.Right);
+
+        var d = TempScales.Get("default");
         var items = new (Color C, string T)[]
         {
-            (Theme.Cool, $"unter {TempScales.Get("default").Normal:0} °C – kühl"),
-            (Theme.Ok,   $"{TempScales.Get("default").Normal:0}–{TempScales.Get("default").Warm:0} °C – normal"),
-            (Theme.Warm, $"{TempScales.Get("default").Warm:0}–{TempScales.Get("default").Hot:0} °C – warm"),
-            (Theme.Hot,  $"über {TempScales.Get("default").Hot:0} °C – heiß   (Grenzen je Bauteil: Einstellungen)"),
+            (Theme.Cool, $"unter {d.Normal:0} °C"), (Theme.Ok, $"{d.Normal:0}–{d.Warm:0} °C"),
+            (Theme.Warm, $"{d.Warm:0}–{d.Hot:0} °C"), (Theme.Hot, $"über {d.Hot:0} °C"),
         };
+        int x = pad, r = (int)(8 * k);
+        int total = items.Sum(i => r + (int)(20 * k) + Ui.TextWidth(g, i.T, font));
+        if (x + total > Width - pad - sw - (int)(12 * k)) return;
         foreach (var (c, t) in items)
         {
-            using (var b = new SolidBrush(c))
-                g.FillEllipse(b, x, (Height - d) / 2, d, d);
-            x += d + (int)(6 * k);
-            var sz = TextRenderer.MeasureText(t, Font);
-            TextRenderer.DrawText(g, t, Font, new Point(x, (Height - sz.Height) / 2), Theme.Muted);
-            x += sz.Width + (int)(18 * k);
+            using (var b = new SolidBrush(c)) g.FillEllipse(b, x, (Height - r) / 2, r, r);
+            x += r + (int)(6 * k);
+            int w = Ui.TextWidth(g, t, font);
+            TextRenderer.DrawText(g, t, font, new Rectangle(x, 0, w + 2, Height), Theme.Muted, f | TextFormatFlags.Left);
+            x += w + (int)(14 * k);
         }
     }
 }

@@ -173,7 +173,13 @@ static class TempScales
 // ===========================================================================
 static class AppPaths
 {
-    public static readonly string Default = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TempMonitor");
+#if DEMO
+    /// Tests arbeiten in einem eigenen Ordner und fassen die echten Einstellungen nie an
+    public static readonly string Default = Environment.GetEnvironmentVariable("TOAST_TEST_ORDNER") is { Length: > 0 } t ? t :
+#else
+    public static readonly string Default =
+#endif
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TempMonitor");
     static readonly string Pointer = Path.Combine(Default, "speicherort.txt");
     public static readonly string Config = Resolve();
 
@@ -237,7 +243,10 @@ sealed class DataLogger
     public string? LastError { get; private set; }
     public bool Enabled => AppSettings.Instance.LogEnabled;
 
-    public void Clear() => _columns.Clear();
+    // Spalten ändert die Oberfläche, geschrieben wird im Mess-Thread
+    readonly object _gate = new();
+    /// Spalten in einem Rutsch neu festlegen
+    public void Setup(Action fill) { lock (_gate) { _columns.Clear(); _headerLine = ""; fill(); } }
 
     public string Add(string header, Func<float?> value)
     {
@@ -252,6 +261,11 @@ sealed class DataLogger
 
     /// Wird jede Sekunde aufgerufen; schreibt im eingestellten Abstand
     public void Tick()
+    {
+        lock (_gate) Write();
+    }
+
+    void Write()
     {
         if (!Enabled || _columns.Count == 0) return;
         var now = DateTime.Now;

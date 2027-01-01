@@ -485,9 +485,8 @@ sealed class HistoryChart : Control
 // ===========================================================================
 // Reiter "Analyse": Verlauf, Gesundheit, Kühlungs-Test
 // ===========================================================================
-sealed class AnalysisView : FlowLayoutPanel
+sealed class AnalysisView : PagePanel
 {
-    readonly List<Control> _full = new();
     readonly HistoryPanel _history;
     readonly HealthPanel _health;
     readonly CoolingTestPanel _test;
@@ -497,41 +496,17 @@ sealed class AnalysisView : FlowLayoutPanel
 
     public AnalysisView(IComputer computer, Func<KeySensors?> keys, FanController? fans)
     {
-        AutoScroll = true;
-        BackColor = Theme.Background;
-        Padding = new Padding(S(12), S(6), S(12), S(12));
-        Resize += (_, _) => ResizeFull();
-        DarkMode.Use(this);
-        DarkMode.NoHorizontalScroll(this);
-
-        Section("Verlauf aus den Aufzeichnungen", Theme.Accent);
-        _history = new HistoryPanel { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        BeginTab("Verlauf");
+        _history = new HistoryPanel();
         AddFull(_history);
 
-        Section("Gesundheits-Check", Theme.Ok);
-        _health = new HealthPanel(computer, keys, fans) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        BeginTab("Gesundheits-Check");
+        _health = new HealthPanel(computer, keys, fans);
         AddFull(_health);
 
-        Section("Kühlungs-Test", Theme.Hot);
-        _test = new CoolingTestPanel(computer, keys, fans) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        BeginTab("Kühlungs-Test");
+        _test = new CoolingTestPanel(computer, keys, fans);
         AddFull(_test);
-    }
-
-    void Section(string title, Color accent) =>
-        AddFull(new SectionHeader(title, accent) { Height = S(40), Margin = new Padding(S(6), S(14), S(6), S(4)) });
-
-    void AddFull(Control c)
-    {
-        _full.Add(c);
-        Controls.Add(c);
-        SetFlowBreak(c, true);
-        ResizeFull();
-    }
-
-    void ResizeFull()
-    {
-        int w = DarkMode.FullWidth(this, S(16));
-        foreach (var c in _full) c.Width = w;
     }
 
     /// Beim Öffnen des Reiters
@@ -555,7 +530,7 @@ sealed class AnalysisView : FlowLayoutPanel
 // ---------------------------------------------------------------------------
 // Verlauf: Zeitraum wählen, Werte an-/abhaken, Diagramm
 // ---------------------------------------------------------------------------
-sealed class HistoryPanel : Panel
+sealed class HistoryPanel : CardPanel
 {
     readonly ComboBox _range;
     readonly CheckedListBox _list;
@@ -583,7 +558,7 @@ sealed class HistoryPanel : Panel
     {
         BackColor = Theme.Card;
         Height = S(500);
-        _range = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, ForeColor = Theme.Text };
+        _range = new DarkCombo { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, ForeColor = Theme.Text };
         _range.SelectedIndexChanged += (_, _) => { if (!_filling) Load(); };
         _reset = PageBar.Button("Ganz anzeigen", K, 130);
         _reset.Click += (_, _) => _chart!.ResetZoom();
@@ -736,7 +711,7 @@ sealed class HistoryPanel : Panel
 // ---------------------------------------------------------------------------
 // Gesundheits-Check: Trends aus den Aufzeichnungen + SSD-Werte
 // ---------------------------------------------------------------------------
-sealed class HealthPanel : Panel
+sealed class HealthPanel : CardPanel
 {
     enum Level { Good, Watch, Bad, Info }
     sealed record Finding(Level Level, string Title, string Text);
@@ -995,14 +970,12 @@ sealed class HealthPanel : Panel
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        g.Clear(BackColor);
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var pen = new Pen(Theme.Border)) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
         int y = RowsTop;
         int w = Math.Max(S(200), Width - S(60));
         foreach (var f in _items)
         {
-            var col = f.Level switch { Level.Good => Theme.Ok, Level.Watch => Theme.Warm, Level.Bad => Theme.Hot, _ => Theme.Muted };
+            var col = f.Level switch { Level.Good => Theme.Cool, Level.Watch => Theme.Warm, Level.Bad => Theme.Hot, _ => Theme.Muted };
             using (var b = new SolidBrush(col)) g.FillEllipse(b, S(16), y + S(5), S(11), S(11));
             TextRenderer.DrawText(g, f.Title, TitleFont, new Point(S(38), y), Theme.Text, TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(g, f.Text, TextFont, new Rectangle(S(38), y + S(22), w, Height), Theme.Muted,
@@ -1029,7 +1002,7 @@ sealed class CoolingResult
     public string? Aborted { get; set; }
 }
 
-sealed class CoolingTestPanel : Panel
+sealed class CoolingTestPanel : CardPanel
 {
     static readonly string FilePath = Path.Combine(
         AppPaths.Config, "kuehlungstest.json");
@@ -1070,7 +1043,7 @@ sealed class CoolingTestPanel : Panel
                    "Dauertemperatur, Leistung und ob der Prozessor wegen Hitze heruntertaktet. Die Lüfter laufen dabei nach dem aktuellen Profil. " +
                    "Bei 95 °C bricht der Test von selbst ab. Ergebnisse werden gespeichert, damit du später vergleichen kannst (z. B. nach dem Entstauben).",
         };
-        _duration = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, ForeColor = Theme.Text };
+        _duration = new DarkCombo { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, ForeColor = Theme.Text };
         _duration.Items.AddRange(new object[] { "3 Minuten", "5 Minuten", "10 Minuten" });
         _duration.SelectedIndex = 1;
         _start = PageBar.Button("Test starten", K, 150);

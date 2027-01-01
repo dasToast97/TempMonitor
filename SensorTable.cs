@@ -172,19 +172,19 @@ sealed class CollapsibleHeader : Control
     public void AddContent(Control c)
     {
         _content.Add(c);
-        c.Visible = _parentVisible && _expanded;
+        PagePanel.SetFolded(c, !(_parentVisible && _expanded));
     }
 
     /// Sichtbarkeit von oben nach unten weitergeben
     public void ApplyVisibility(bool parentVisible)
     {
         _parentVisible = parentVisible;
-        Visible = parentVisible;
+        PagePanel.SetFolded(this, !parentVisible);
         bool show = parentVisible && _expanded;
         foreach (var c in _content)
         {
             if (c is CollapsibleHeader h) h.ApplyVisibility(show);
-            else c.Visible = show;
+            else PagePanel.SetFolded(c, !show);
         }
     }
 
@@ -303,7 +303,7 @@ sealed class SensorTable : Control
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
         BackColor = Theme.Background;
-        new ToolTip().SetToolTip(this, "Kopfzeile: alle auf-/zuklappen · Gruppe anklicken: auf-/zuklappen · Rechtsklick auf einen Wert: ausblenden, anheften, Min/Max zurücksetzen");
+        Ui.Tip(this, "Kopfzeile: alle auf-/zuklappen · Gruppe anklicken: auf-/zuklappen · Rechtsklick auf einen Wert: ausblenden, anheften, Min/Max zurücksetzen");
     }
 
     public int SensorCount => _groups.Sum(g => g.Sensors.Count);
@@ -571,7 +571,7 @@ sealed class DriverBanner : Panel
         Margin = new Padding((int)(6 * k), (int)(10 * k), (int)(6 * k), (int)(4 * k));
         Padding = new Padding((int)(16 * k), (int)(10 * k), (int)(16 * k), (int)(10 * k));
 
-        var btn = new Button
+        var btn = new FlatBtn
         {
             Text = "Treiber installieren",
             Dock = DockStyle.Right,

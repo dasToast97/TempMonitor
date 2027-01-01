@@ -191,6 +191,8 @@ sealed class FanSettings
     public float BoardLimit { get; set; } = 65f;
     public bool BoardDefaultMigrated { get; set; }
     public bool StallDetection { get; set; }
+    /// Zweiter Prozess, der nach Absturz oder Hänger die Lüfter sichert und neu startet
+    public bool Watchdog { get; set; } = true;
 
     /// Version des Lernverfahrens – bei Änderungen wird altes Gelerntes verworfen
     public int LearnVersion { get; set; }
@@ -414,6 +416,10 @@ sealed class SourceState
     public DateTime? SnapTime;
     public float SnapT, SnapOut;
     public int SnapBucket = -1;
+    /// Geglättete Auslastung (kurze Lastspitzen verstellen nichts) und Temperatur vor ein paar Sekunden
+    public float? Load;
+    public float? Before;
+    public float Slope;
 }
 
 /// Nur Drehzahlanzeige, keine Steuerung
@@ -481,10 +487,17 @@ sealed class FanChannel
 
     // Erfolgskontrolle: reagiert der Lüfter überhaupt auf unsere Befehle?
     public bool NotControllable;
+    /// Aufgegebene Lüfter werden nach einer Pause erneut versucht (nicht bis zum Neustart abgeschrieben)
+    public DateTime? RetryAt;
+    public int Retries;
+    public bool EmergencyTried;
     public int TestFailures;
     public DateTime? TestStart;
     public float TestFromPct, TestToPct, TestStartRpm;
     public float LastTestedPct = -1;
+    /// Seit so vielen Messungen läuft er mit (fast) gleicher Leistung
+    public int SteadyTicks;
+    public float SteadyPct;
     public float IdentifyStartRpm = -1;
     /// Erkennen: true = anhalten (fällt am besten auf), false = hochdrehen (wenn er gerade steht)
     public bool IdentifyStop;
@@ -544,7 +557,7 @@ sealed class FanController
 {
     readonly object _lock = new();
     readonly FanSettings _s;
-    DateTime _lastSave = DateTime.Now;
+    DateTime _lastSave = Uhr.Now;
 
     public List<FanChannel> Channels { get; } = new();
     public int HiddenCount { get; private set; }
@@ -586,12 +599,86 @@ sealed class FanController
     public FanController(FanSettings settings) => _s = settings;
 
     // ---------------------------------------------------------------------
+    // Schutz: Messwerte überwachen, Lebenszeichen, Notbetrieb
+    // ---------------------------------------------------------------------
+    public readonly Dictionary<Component, TempWatch> Watch = Components.All.ToDictionary(c => c, _ => new TempWatch());
+    /// Meldet, ob ein Bauteil seit mehreren Sekunden keine neuen Werte mehr geliefert hat (Treiber hängt)
+    public Func<IHardware, bool>? IsStale { get; set; }
+    /// Grafiktreiber: nie gleichzeitig lesen und schreiben
+    public static readonly object GpuGate = new();
+    long _lastTick;
+    volatile bool _released;
+    volatile bool _panic;
+
+    /// Sekunden seit dem letzten vollständigen Regel-Durchlauf
+    public double SecondsSinceTick => _lastTick == 0 ? 0 : (Environment.TickCount64 - Interlocked.Read(ref _lastTick)) / 1000.0;
+    public bool Released => _released;
+
+    /// Alle Bauteile, deren Messwert gerade fehlt oder nicht stimmt
+    public IEnumerable<Component> BlindComponents => Components.All.Where(c => Watch[c].Blind && Channels.Any(ch => ch.Cfg.Uses(c)));
+
+    /// Kurzer Zustand für die Anzeige: 0 = gut, 1 = Hinweis, 2 = Alarm
+    public (int Level, string Title, string Text) SafetyState()
+    {
+        if (_panic) return (2, "Notbetrieb", "Die Regelung antwortet nicht – Lüfter laufen auf sicherer Leistung.");
+        if (PumpAlarm is string pa) return (2, "Pumpe prüfen", pa);
+        if (Profile == FanProfile.Bios)
+            return FanSession.Unclean ? (1, "Feste Leistung", "Nach einem Absturz übernimmt das BIOS erst nach einem PC-Neustart wieder.")
+                                      : (0, "BIOS regelt", "Toast Temperatur greift nicht ein.");
+        foreach (var c in Components.All)
+            if (Watch[c].Hot && _s.EmergencyEnabled) return (2, "Notkühlung", $"{CompName(c)} {Watch[c].Last:0} °C");
+        if (BlindComponents.Any())
+            return (2, "Sensor fehlt", $"{CompName(BlindComponents.First())} liefert keine brauchbaren Werte – Lüfter laufen schneller.");
+        var bad = Channels.Where(c => c.Faulted || c.NotControllable).ToList();
+        if (bad.Count > 0) return (1, "Schutz aktiv", $"{bad.Count} Lüfter ohne Steuerung: {bad[0].DisplayName}");
+        return (0, "Schutz aktiv", "Alle Sensoren antworten.");
+    }
+
+    void UpdateWatch()
+    {
+        foreach (var c in Components.All)
+            Watch[c].Update(Temp(c), c is Component.Board ? null : Load(c), _s.Critical(c), c is Component.Cpu or Component.Gpu, Uhr.Now);
+    }
+
+    /// Gilt die Notkühlung für diesen Lüfter? Mainboard-Lüfter und Pumpen helfen immer mit, egal was angehakt ist;
+    /// der Grafikkarten-Lüfter nur bei der eigenen Karte.
+    string? EmergencyFor(FanChannel ch)
+    {
+        if (!_s.EmergencyEnabled) return null;
+        foreach (var c in Components.All)
+        {
+            if (!Watch[c].Hot) continue;
+            if (ch.IsGpu && c is not (Component.Gpu or Component.Hotspot)) continue;
+            return $"{CompName(c)} {Watch[c].Last:0} °C (Grenze {_s.Critical(c):0} °C)";
+        }
+        return null;
+    }
+
+    /// Sichere feste Leistung für einen Lüfter, wenn die Regelung ausfällt
+    static float SafePercent(FanChannel ch) =>
+        ch.Kind == FanKind.Pump ? 100f : Math.Clamp(Math.Max(Math.Max(ch.Output, 70f), (ch.Cfg.StartPercent ?? 0f) + 15f), 70f, 100f);
+
+    /// Vom Wächter aufgerufen, wenn die Regelung hängt: alle Lüfter ohne Umweg auf sichere Leistung.
+    /// Wartet bewusst nicht auf die Sperre – die hält womöglich gerade der hängende Durchlauf.
+    public void Panic()
+    {
+        if (_released || Profile == FanProfile.Bios) return;
+        _panic = true;
+        foreach (var ch in Channels.ToArray())
+        {
+            if (ch.MonitorOnly) continue;
+            var c = ch;
+            Task.Run(() => { try { Write(c, SafePercent(c)); } catch { } });
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Hauptwerte je Bauteil
     // ---------------------------------------------------------------------
     public ISensor? TempSensor(Component c) => _temp.TryGetValue(c, out var s) ? s : null;
 
     public float? Temp(Component c) =>
-        TempSensor(c)?.Value is float v && v > 1 && v < 125 ? v : null;
+        TempSensor(c) is ISensor s && s.Value is float v && v > 1 && v < 125 && IsStale?.Invoke(s.Hardware) != true ? v : null;
 
     public float? Load(Component c) => c switch
     {
@@ -646,6 +733,14 @@ sealed class FanController
 
         foreach (var hw in computer.Hardware)
             AddChannels(hw, hw);
+
+        // Letzte Sitzung hart beendet: die Mainboard-Lüfter stehen noch auf irgendeinem alten Wert -> sofort auf sichere Leistung
+        if (FanSession.Unclean)
+        {
+            foreach (var ch in Channels.Where(c => !c.IsGpu && c.Ext == null && c.Od8 == null && !c.MonitorOnly)) SafeDefault(ch);
+            ErrorLog.Write("Letzte Sitzung wurde hart beendet – Lüfter auf sichere Leistung gesetzt, das BIOS übernimmt nach dem nächsten PC-Neustart wieder");
+            return;   // „stand beim Start still“ sagt jetzt nichts über das BIOS aus
+        }
 
         // Prüfen, ob das BIOS allein alle Lüfter zum Drehen bringt: stand ein bekannter Lüfter beim Start,
         // obwohl das BIOS ihm Leistung gibt, reicht dessen Vorgabe nicht zum Anlaufen -> ohne Toast Temperatur bleibt er aus
@@ -920,10 +1015,14 @@ sealed class FanController
             ch.Faulted = false;
             ch.NoSpinTicks = 0;
             ch.TestStart = null;
-            ch.LastTestedPct = -1;
+            // Lief der Lüfter gleichmäßig, bleibt das der Ausgangspunkt: So fällt auch ein Lüfter auf,
+            // der genau beim Profilwechsel nicht reagiert
+            if (ch.SteadyTicks >= 10 && ch.Output >= 0 && ch.Rpm?.Value is float rs) { ch.LastTestedPct = ch.Output; ch.TestStartRpm = rs; }
+            else ch.LastTestedPct = -1;
+            ch.SteadyTicks = 0;
             ch.ReadbackMismatchTicks = 0;
             ch.ResetStates();
-            if (p == FanProfile.Bios) SafeDefault(ch);
+            if (p == FanProfile.Bios) { SafeDefault(ch); ch.LastTestedPct = -1; }
         }
     }
 
@@ -945,7 +1044,7 @@ sealed class FanController
     {
         var l = Laptop;
         if (l == null) return;
-        var now = DateTime.Now;
+        var now = Uhr.Now;
         if ((now - _laptopRead).TotalSeconds >= 3) { _laptopRead = now; l.Refresh(); }
 
         if (!_s.LaptopControl || prof.Profile == FanProfile.Bios)
@@ -1068,11 +1167,17 @@ sealed class FanController
     {
         lock (_lock)
         {
+            if (!SafeToStop(out var why))
+            {
+                foreach (var ch in Calibratable) ch.CalNote = $"nicht gestartet – {why}, bitte im Leerlauf kalibrieren";
+                return;
+            }
+            foreach (var c in Components.All) _calStart[c] = Temp(c);
             foreach (var ch in Calibratable)
             {
                 ch.CalPhase = 1;
                 ch.CalPct = 100;
-                ch.CalNext = DateTime.Now.AddSeconds(10);
+                ch.CalNext = Uhr.Now.AddSeconds(10);
                 ch.CalNote = null;
                 Write(ch, 100);
                 ch.Output = 100;
@@ -1094,23 +1199,40 @@ sealed class FanController
         }
     }
 
+    readonly Dictionary<Component, float?> _calStart = new();
+
+    /// Muss die Kalibrierung abbrechen? Feste Grenzen, schneller Anstieg seit Beginn (z. B. weil ein als Lüfter
+    /// angezeigter Anschluss in Wahrheit die Pumpe ist) oder fehlender Messwert
+    bool CalibrationUnsafe()
+    {
+        if ((Temp(Component.Cpu) ?? 0) > 80 || (Temp(Component.Gpu) ?? 0) > 80 || (Temp(Component.Board) ?? 0) > 70) return true;
+        foreach (var c in Components.All)
+        {
+            if (_calStart.GetValueOrDefault(c) is not float t0) continue;
+            if (Watch[c].Lost) return true;
+            if (Temp(c) is float t && t - t0 >= (c == Component.Board ? 10 : 15)) return true;
+        }
+        return false;
+    }
+
     void CalibrateStep(FanChannel ch)
     {
         // Sicherheit: während der Messung laufen Lüfter langsam – bei Hitze sofort abbrechen
-        if ((Temp(Component.Cpu) ?? 0) > 85 || (Temp(Component.Gpu) ?? 0) > 85 || (Temp(Component.Board) ?? 0) > 75)
+        if (CalibrationUnsafe())
         {
             foreach (var c in Channels.Where(c => c.CalPhase > 0))
             {
                 c.CalPhase = 0;
-                c.CalNote = "abgebrochen – zu warm, bitte im Leerlauf kalibrieren";
+                c.CalNote = "zum Schutz abgebrochen – es wurde zu warm. Bitte im Leerlauf kalibrieren und prüfen, ob eine Pumpe als Lüfter eingestellt ist";
                 c.ResetStates();
                 SafeDefault(c);
+                c.KickUntil = Uhr.Now.AddSeconds(3);
             }
             return;
         }
 
         float rpm = ch.Rpm?.Value ?? 0;
-        if (DateTime.Now < ch.CalNext)
+        if (Uhr.Now < ch.CalNext)
         {
             Write(ch, ch.CalPct);
             ch.Output = ch.CalPct;
@@ -1154,7 +1276,7 @@ sealed class FanController
                 }
                 ch.CalPhase = 2;
                 ch.CalPct = 0;
-                ch.CalNext = DateTime.Now.AddSeconds(10);
+                ch.CalNext = Uhr.Now.AddSeconds(10);
                 break;
 
             case 2:
@@ -1168,7 +1290,7 @@ sealed class FanController
                 }
                 ch.CalPhase = 3;
                 ch.CalPct = 4;
-                ch.CalNext = DateTime.Now.AddSeconds(5);
+                ch.CalNext = Uhr.Now.AddSeconds(5);
                 break;
 
             case 3:
@@ -1179,7 +1301,7 @@ sealed class FanController
                     // jetzt läuft er: langsam herunterfahren, bis er stehen bleibt
                     ch.CalLastRun = ch.CalPct;
                     ch.CalPhase = 4;
-                    ch.CalNext = DateTime.Now.AddSeconds(4);
+                    ch.CalNext = Uhr.Now.AddSeconds(4);
                     break;
                 }
                 ch.CalPct += 3;
@@ -1190,7 +1312,7 @@ sealed class FanController
                     Done("läuft erst über 70 % an – keine Untergrenze gesetzt");
                     return;
                 }
-                ch.CalNext = DateTime.Now.AddSeconds(5);
+                ch.CalNext = Uhr.Now.AddSeconds(5);
                 break;
 
             default:
@@ -1203,15 +1325,15 @@ sealed class FanController
                     if (ch.CalPct < 1)
                     {
                         ch.Cfg.StopPercent = 1;
-                        ch.KickUntil = DateTime.Now.AddSeconds(2);
+                        ch.KickUntil = Uhr.Now.AddSeconds(2);
                         Done($"läuft ab {ch.Cfg.StartPercent:0} % an und läuft bis ganz unten weiter, höchstens {ch.Cfg.MaxRpm:N0} U/min");
                         return;
                     }
-                    ch.CalNext = DateTime.Now.AddSeconds(4);
+                    ch.CalNext = Uhr.Now.AddSeconds(4);
                     break;
                 }
                 ch.Cfg.StopPercent = Math.Min(ch.Cfg.StartPercent ?? 100, ch.CalLastRun + 3);   // kleine Reserve
-                ch.KickUntil = DateTime.Now.AddSeconds(3);   // steht jetzt – gleich wieder anschieben
+                ch.KickUntil = Uhr.Now.AddSeconds(3);   // steht jetzt – gleich wieder anschieben
                 Done($"läuft ab {ch.Cfg.StartPercent:0} % an, dreht danach bis {ch.Cfg.StopPercent:0} % weiter, höchstens {ch.Cfg.MaxRpm:N0} U/min");
                 return;
         }
@@ -1347,7 +1469,7 @@ sealed class FanController
             ch.IdentifyStartCpu = Temp(Component.Cpu) ?? 0;
             ch.IdentifyStartGpu = Temp(Component.Hotspot) ?? Temp(Component.Gpu) ?? 0;
             // Pumpen nur kurz anhalten (Wasser puffert die Wärme), Lüfter etwas länger
-            ch.IdentifyUntil = DateTime.Now.AddSeconds(ch.IdentifyStop && ch.Kind == FanKind.Pump ? 5 : 7);
+            ch.IdentifyUntil = Uhr.Now.AddSeconds(ch.IdentifyStop && ch.Kind == FanKind.Pump ? 5 : 7);
             ch.IdentifyStartRpm = rpm;
             ch.IdentifyMinRpm = float.MaxValue;
             ch.IdentifyMaxRpm = 0;
@@ -1386,18 +1508,22 @@ sealed class FanController
 
     public void Save() { lock (_lock) _s.Save(); }
 
-    /// Alle Lüfter zurück an BIOS / Treiber. Wird beim Beenden und bei Fehlern aufgerufen.
+    /// Alle Lüfter zurück an BIOS / Treiber. Wird beim Beenden, im Energiesparmodus und bei Fehlern aufgerufen.
+    /// Danach greift die Regelung nicht mehr ein (bis Resume).
     public void RestoreAll()
     {
-        lock (_lock)
+        _released = true;
+        // Hängt gerade ein Durchlauf, nicht ewig warten: lieber ohne Sperre zurückgeben als gar nicht
+        bool locked = Monitor.TryEnter(_lock, 2000);
+        try
         {
-            foreach (var ch in Channels)
+            foreach (var ch in Channels.ToArray())
             {
                 SafeDefault(ch);
                 // „Zurück ans BIOS“ stellt den Zustand vom Programmstart wieder her. Stand der Lüfter damals schon
                 // (z. B. von einem früheren Lauf im Leerlauf angehalten), wäre das wieder „aus“ – dann lieber eine
                 // sichere feste Leistung, bis das BIOS nach dem nächsten Neustart wieder selbst übernimmt.
-                if (!ch.IsGpu && ch.Od8 == null && ch.Ext == null && ch.Control != null && !ch.Cfg.NoTachSignal
+                if (!FanSession.Unclean && !ch.IsGpu && ch.Od8 == null && ch.Ext == null && ch.Control != null && !ch.Cfg.NoTachSignal
                     && ch.InitRpm is float ir && ir < 100)
                 {
                     float safe = ch.Kind == FanKind.Pump ? 100f : Math.Max(50f, (ch.Cfg.StartPercent ?? 35f) + 15f);
@@ -1406,7 +1532,19 @@ sealed class FanController
             }
             try { Laptop?.Restore(); } catch { }
             try { Uniwill?.Release(); } catch { }
-            _s.Save();
+            FanSession.End();
+            try { _s.Save(); } catch { }
+        }
+        finally { if (locked) Monitor.Exit(_lock); }
+    }
+
+    /// Nach RestoreAll wieder regeln (z. B. wenn der PC doch nicht schlafen gegangen ist)
+    public void Resume()
+    {
+        lock (_lock)
+        {
+            _released = false;
+            ResetForProfile(Profile);
         }
     }
 
@@ -1414,16 +1552,34 @@ sealed class FanController
     {
         if (ch.Od8 != null) { try { ch.Od8.Restore(); } catch { } }
         if (ch.Ext != null) { try { ch.Ext.Release(); } catch { } }
-        try { ch.Control?.SetDefault(); } catch { }
+        try
+        {
+            // Nach einem Absturz kennt auch die Bibliothek nur noch den zuletzt gesetzten Wert, nicht die BIOS-Regelung.
+            // Der könnte viel zu niedrig sein -> sichere feste Leistung, bis der PC neu startet.
+            if (FanSession.Unclean && !ch.IsGpu && ch.Od8 == null && ch.Control != null)
+                ch.Control.SetSoftware(ch.Kind == FanKind.Pump ? 100f : Math.Max(60f, (ch.Cfg.StartPercent ?? 0f) + 15f));
+            else ch.Control?.SetDefault();
+        }
+        catch { }
         ch.Output = -1;
     }
 
     /// Drehzahl setzen – bei AMD RX 6000+ über Overdrive 8, sonst über die Bibliothek
     static void Write(FanChannel ch, float pct)
     {
-        if (ch.Od8 != null) ch.Od8.SetPercent(pct);
+        if (ch.IsGpu)
+        {
+            // Hängt der Grafiktreiber gerade beim Lesen, diesen Takt auslassen statt alle anderen Lüfter aufzuhalten
+            if (!Monitor.TryEnter(GpuGate, 300)) return;
+            try { if (ch.Od8 != null) ch.Od8.SetPercent(pct); else ch.Control?.SetSoftware(pct); }
+            finally { Monitor.Exit(GpuGate); }
+        }
         else if (ch.Ext != null) ch.Ext.SetPercent(pct);
-        else ch.Control?.SetSoftware(pct);
+        else if (ch.Control != null)
+        {
+            FanSession.Begin();
+            ch.Control.SetSoftware(pct);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1431,8 +1587,12 @@ sealed class FanController
     // ---------------------------------------------------------------------
     public void Tick()
     {
+        if (_released) return;
         lock (_lock)
         {
+            if (_released) return;
+            _panic = false;
+            try { UpdateWatch(); } catch { }
             var prof = Profiles.Get(Profile);
             try { TickLaptop(prof); } catch (Exception ex) { LaptopStatus = "Fehler: " + ex.Message; }
             try { Uniwill?.Tick(); } catch { }
@@ -1451,18 +1611,39 @@ sealed class FanController
                     catch (Exception ex)
                     {
                         SafeDefault(ch);
-                        ch.Faulted = true;
+                        GiveUp(ch, faulted: true);
                         ch.Status = "Fehler – BIOS übernimmt: " + ex.Message;
                     }
                 }
             }
 
-            if ((DateTime.Now - _lastSave).TotalSeconds > 60)
+            if ((Uhr.Now - _lastSave).TotalSeconds > 60)
             {
                 _s.Save();
-                _lastSave = DateTime.Now;
+                _lastSave = Uhr.Now;
             }
+            Interlocked.Exchange(ref _lastTick, Environment.TickCount64);
         }
+    }
+
+    /// Lüfter vorerst aufgeben – aber nicht für immer: nach 1, 5, 15 und dann alle 30 Minuten neu versuchen.
+    /// Ein kurzer Aussetzer (Treiber, Wackelkontakt) soll keinen Lüfter bis zum Neustart lahmlegen.
+    static void GiveUp(FanChannel ch, bool faulted)
+    {
+        if (faulted) ch.Faulted = true; else ch.NotControllable = true;
+        double min = (ch.Retries++) switch { 0 => 1, 1 => 5, 2 => 15, _ => 30 };
+        ch.RetryAt = Uhr.Now.AddMinutes(min);
+        ErrorLog.Write($"Lüfter „{ch.DisplayName}“ {(faulted ? "gestört" : "reagiert nicht")} – neuer Versuch in {min:0} min");
+    }
+
+    static void Retry(FanChannel ch)
+    {
+        ch.RetryAt = null;
+        ch.Faulted = ch.NotControllable = false;
+        ch.NoSpinTicks = ch.TestFailures = ch.ReadbackMismatchTicks = 0;
+        ch.TestStart = null;
+        ch.LastTestedPct = -1;
+        ch.KickUntil = Uhr.Now.AddSeconds(4);
     }
 
     /// Pumpe ausgefallen/zu langsam -> Text der Warnung, sonst null. Solange gesetzt: alle Lüfter voll.
@@ -1477,7 +1658,7 @@ sealed class FanController
         string? alarm = null;
         foreach (var ch in Channels.Where(c => c.Kind == FanKind.Pump && c.Rpm != null && c.Ext is not OasisFan))
         {
-            if (ch.Identifying || ch.CalPhase > 0 || (DateTime.Now - ch.IdentifyEndedAt).TotalSeconds < 15) { ch.PumpLowTicks = 0; continue; }
+            if (ch.Identifying || ch.CalPhase > 0 || (Uhr.Now - ch.IdentifyEndedAt).TotalSeconds < 15) { ch.PumpLowTicks = 0; continue; }
             if (ch.Rpm!.Value is not float rpm) continue;
             bool low = rpm < 300 || (ch.PumpBaseline > 800 && rpm < ch.PumpBaseline * 0.35f);
             if (!low)
@@ -1557,7 +1738,7 @@ sealed class FanController
         }
 
         // ----- Erkennen: einige Sekunden anhalten (oder hochdrehen, wenn er steht) -----
-        if (DateTime.Now < ch.IdentifyUntil)
+        if (Uhr.Now < ch.IdentifyUntil)
         {
             // Schutz geht vor: wird es während des Anhaltens warm, sofort abbrechen und voll kühlen
             if (ch.IdentifyStop)
@@ -1566,7 +1747,7 @@ sealed class FanController
                 if (cpu >= 85 || gpu >= 100 || (Temp(Component.Gpu) ?? 0) >= 90 || cpu - ch.IdentifyStartCpu >= 8 || gpu - ch.IdentifyStartGpu >= 10)
                 {
                     ch.IdentifyStop = false;
-                    ch.IdentifyUntil = DateTime.Now.AddSeconds(2);   // kurz voll aufdrehen, dann normal weiter
+                    ch.IdentifyUntil = Uhr.Now.AddSeconds(2);   // kurz voll aufdrehen, dann normal weiter
                     ch.IdentifyResult = "Zum Schutz abgebrochen – die Temperatur stieg beim Anhalten. Der Lüfter läuft wieder.";
                 }
             }
@@ -1615,9 +1796,23 @@ sealed class FanController
                 SafeDefault(ch);
             }
             ch.IdentifyFinished = true;
-            ch.IdentifyEndedAt = DateTime.Now;
-            ch.KickUntil = DateTime.Now.AddSeconds(3);   // nach dem Anhalten kräftig wieder anlaufen
+            ch.IdentifyEndedAt = Uhr.Now;
+            ch.KickUntil = Uhr.Now.AddSeconds(3);   // nach dem Anhalten kräftig wieder anlaufen
             if (prof.Profile == FanProfile.Bios) SafeDefault(ch);
+        }
+
+        if ((ch.NotControllable || ch.Faulted) && prof.Profile != FanProfile.Bios)
+        {
+            // Im Notfall trotzdem versuchen – schaden kann es nicht
+            if (EmergencyFor(ch) is string why)
+            {
+                try { Write(ch, 100); } catch { }
+                ch.EmergencyTried = true;
+                ch.Status = "⚠ Notkühlung – " + why + " (Lüfter reagierte zuletzt nicht, wird trotzdem auf 100 % gestellt)";
+                return true;
+            }
+            if (ch.EmergencyTried) { ch.EmergencyTried = false; SafeDefault(ch); }
+            if (ch.RetryAt is DateTime ra && Uhr.Now >= ra) Retry(ch);
         }
 
         if (ch.NotControllable)
@@ -1654,8 +1849,8 @@ sealed class FanController
         string key = why.Split(' ')[0] + why.Split(' ').ElementAtOrDefault(1);
         lock (_boostLog)
         {
-            if (_boostLog.TryGetValue(key, out var last) && (DateTime.Now - last).TotalMinutes < 10) return;
-            _boostLog[key] = DateTime.Now;
+            if (_boostLog.TryGetValue(key, out var last) && (Uhr.Now - last).TotalMinutes < 10) return;
+            _boostLog[key] = Uhr.Now;
         }
         string temps = string.Join(", ", Components.All.Select(c => Temp(c) is float t ? $"{CompName(c)} {t:0} °C" : null).Where(x => x != null));
         ErrorLog.Write($"Lüfter hochgefahren – {why} ({temps})");
@@ -1683,6 +1878,13 @@ sealed class FanController
         var g = GroupOf(ch)!;
         var leader = LeaderOf(g)!;
 
+        if ((leader.Output < 0 || leader.Faulted) && EmergencyFor(ch) is string alone)
+        {
+            ch.Output = 100;
+            Write(ch, 100);
+            ch.Status = "⚠ Notkühlung – " + alone;
+            return;
+        }
         if (leader.Output < 0 || leader.Faulted)
         {
             if (ch.Output >= 0) SafeDefault(ch);
@@ -1695,7 +1897,9 @@ sealed class FanController
         // Während der führende Lüfter per „Erkennen“ auf 100 % läuft, nicht mitziehen
         float src = leader.Identifying ? (ch.Output >= 0 ? ch.Output : leader.Output) : leader.Output;
         float next = Math.Clamp(src, min, max);
-        ch.ZeroStopped = leader.ZeroStopped && CanStop(ch);
+        string? hot = EmergencyFor(ch);
+        if (hot != null) next = max;
+        ch.ZeroStopped = hot == null && leader.ZeroStopped && CanStop(ch);
         if (ch.ZeroStopped) next = 0;
         ch.Output = next;
         ch.Driver = leader.Driver;
@@ -1703,7 +1907,8 @@ sealed class FanController
         Write(ch, next);
         ch.Status = $"Gruppe „{g.Name}“ · folgt {leader.DisplayName}" +
                     (leader.Driver is Component d && leader.DriverTemp is float t ? $" (bestimmt von {Components.Name(d)}, {t:0} °C)" : "");
-        if (leader.Status.StartsWith("⚠")) ch.Status = "⚠ " + ch.Status;
+        if (hot != null) ch.Status = "⚠ Notkühlung – " + hot;
+        else if (leader.Status.StartsWith("⚠")) ch.Status = "⚠ " + ch.Status;
         if (ch.ZeroStopped) ch.Status = $"Gruppe „{g.Name}“ · steht still wie {leader.DisplayName} (Leerlauf)";
         if (ch.Od8?.LastError is string err) ch.Status += $" · {err}";
         CheckResponse(ch, next);
@@ -1745,8 +1950,8 @@ sealed class FanController
         if (!cool) { ch.QuietSince = null; return false; }
         if (ch.ZeroStopped) return true;
         // Erst nach 30 s Ruhe anhalten, und frühestens 60 s nach dem letzten Anlaufen
-        ch.QuietSince ??= DateTime.Now;
-        return (DateTime.Now - ch.QuietSince.Value).TotalSeconds >= 30 && (DateTime.Now - ch.RestartedAt).TotalSeconds >= 60;
+        ch.QuietSince ??= Uhr.Now;
+        return (Uhr.Now - ch.QuietSince.Value).TotalSeconds >= 30 && (Uhr.Now - ch.RestartedAt).TotalSeconds >= 60;
     }
 
     string ZeroStatus(FanChannel ch)
@@ -1764,7 +1969,7 @@ sealed class FanController
             if (++ch.NoSpinTicks >= 15)
             {
                 SafeDefault(ch);
-                ch.Faulted = true;
+                GiveUp(ch, faulted: true);
                 ch.Status = "Lüfter reagiert nicht – BIOS übernimmt";
             }
         }
@@ -1781,8 +1986,10 @@ sealed class FanController
         Component? driver = null;
         float? driverTemp = null;
         float driverTarget = 0;
-        bool emergency = false;
-        string? emergencyWhy = null;
+        string? emergencyWhy = EmergencyFor(ch);
+        bool emergency = emergencyWhy != null;
+        float safety = 0;                   // Mindestleistung aus Sicherheitsgründen
+        string? safetyWhy = null;
         bool driverHelped = false;          // bestimmendes Bauteil wird von diesem Lüfter nur als Helfer gekühlt
         FanChannel? helperLead = null; float helperStartPct = 0; bool helperCapped = false;
         var (floorPct, _) = Limits(ch, prof);
@@ -1800,7 +2007,20 @@ sealed class FanController
 
         foreach (var c in Components.All)
         {
-            if (!ch.Cfg.Uses(c) || Temp(c) is not float raw) continue;
+            if (!ch.Cfg.Uses(c)) continue;
+            // Messwert fehlt oder ist eingefroren: nicht einfach ignorieren, sondern vorsorglich mehr kühlen
+            if (Watch[c].BlindFloor(c, _s.Critical(c)) is > 0 and var bf && bf > safety
+                && !(c == Component.Hotspot && Temp(Component.Gpu) is float && !Watch[Component.Gpu].Blind))
+            {
+                safety = bf;
+                safetyWhy = $"{CompName(c)}-Sensor {(Watch[c].Frozen ? "steht still" : "antwortet nicht")} – vorsorglich mindestens {bf:0} %";
+            }
+            if (Temp(c) is not float raw) continue;
+            if (_s.EmergencyEnabled && Watch[c].ApproachFloor(_s.Critical(c)) is > 0 and var af && af > safety)
+            {
+                safety = af;
+                safetyWhy = $"{CompName(c)} {raw:0} °C nahe an der Grenze von {_s.Critical(c):0} °C";
+            }
             // Grafikkarten-Lüfter: nach dem Hot Spot regeln (heißester Punkt, eigenes Ziel),
             // die normale GPU-Temperatur nur, wenn die Karte keinen Hot Spot meldet
             if (ch.IsGpu && c == Component.Gpu && Temp(Component.Hotspot) is float) continue;
@@ -1834,8 +2054,6 @@ sealed class FanController
                 }
             }
 
-            if (_s.EmergencyEnabled && raw >= _s.Critical(c)) { emergency = true; emergencyWhy ??= $"{CompName(c)} {raw:0} °C ≥ {_s.Critical(c):0} °C"; }
-
             if (d > desired)
             {
                 desired = d;
@@ -1863,6 +2081,27 @@ sealed class FanController
             }
         }
 
+        if (driver is null && (emergency || safety > 0))
+        {
+            // Kein einziger brauchbarer Messwert: nicht abgeben, sondern sicher weiterkühlen
+            var (_, mx) = Limits(ch, prof);
+            ch.Output = emergency ? mx : Math.Min(mx, Math.Max(safety, ch.Output));
+            ch.ZeroStopped = false;
+            Write(ch, ch.Output);
+            ch.Driver = null;
+            ch.Status = "⚠ " + (emergency ? "Notkühlung – " + emergencyWhy : safetyWhy);
+            LogBoost(emergency ? "Notkühlung: " + emergencyWhy : "Schutz: " + safetyWhy);
+            return;
+        }
+        if (driver is null && Components.All.Any(c => ch.Cfg.Uses(c) && Watch[c].Last != null))
+        {
+            // Nur ein kurzer Aussetzer: Leistung halten, statt zwischen BIOS und Regelung hin und her zu springen.
+            // Bleibt der Wert weg, gilt nach wenigen Sekunden die Mindestleistung von oben.
+            if (ch.ZeroStopped) { ch.ZeroStopped = false; ch.Output = Math.Max(30f, (ch.Cfg.StartPercent ?? 30f) + 8f); }
+            Write(ch, ch.Output);
+            ch.Status = "Messwert fehlt gerade – Leistung wird gehalten";
+            return;
+        }
         if (driver is null)
         {
             SafeDefault(ch);
@@ -1874,7 +2113,8 @@ sealed class FanController
         ch.DriverTemp = driverTemp;
 
         var (min, max) = Limits(ch, prof);
-        desired = Math.Clamp(desired, min, max);
+        bool held = safety > Math.Max(desired, min);
+        desired = Math.Clamp(Math.Max(desired, safety), min, max);
 
         // Sanft ändern: schnell hoch, langsam runter
         // Ruhig einpendeln: schnell hoch; runter erst nach 20 s ohne Anstieg, dann langsam;
@@ -1883,11 +2123,11 @@ sealed class FanController
         if (desired > ch.Output + 0.5f)
         {
             // Helfer steigen langsam ein (höchstens 1,5 % pro Sekunde) statt voll auszuschlagen
-            float upRate = driverHelped ? Math.Min(prof.UpRate, HelperUpRate) : prof.UpRate;
+            float upRate = driverHelped && !held ? Math.Min(prof.UpRate, HelperUpRate) : prof.UpRate;
             next = Math.Min(desired, ch.Output + upRate);
-            ch.LastUpAt = DateTime.Now;
+            ch.LastUpAt = Uhr.Now;
         }
-        else if (desired < ch.Output - 2f && (DateTime.Now - ch.LastUpAt).TotalSeconds >= 20)
+        else if (desired < ch.Output - 2f && (Uhr.Now - ch.LastUpAt).TotalSeconds >= 20)
         {
             next = Math.Max(desired, ch.Output - prof.DownRate);
         }
@@ -1910,6 +2150,12 @@ sealed class FanController
         if (boardGuard)
             ch.Status = $"Mainboard-Grenze: {driverTemp:0} °C liegt über {_s.BoardLimit:0} °C – Lüfter erhöht";
 
+        if (held)
+        {
+            ch.Status = "⚠ " + safetyWhy;
+            if (safety >= 50) LogBoost("Schutz: " + safetyWhy);
+        }
+
         // Sicherheit (optional): zu heiß -> sofort volle Kühlung
         if (emergency)
         {
@@ -1923,7 +2169,7 @@ sealed class FanController
         next = Math.Clamp(next, min, max);
 
         // Lüfter-Stopp im Leerlauf (nur Energiesparend / Ausgewogen, nie bei Notkühlung oder Mainboard-Grenze)
-        if (!emergency && !boardGuard && WantsZero(ch, prof))
+        if (!emergency && !boardGuard && !held && WantsZero(ch, prof))
         {
             if (!ch.ZeroStopped) { ch.ZeroStopped = true; ch.Output = 0; }
             next = 0;
@@ -1935,28 +2181,28 @@ sealed class FanController
             {
                 // Wieder anlaufen: kurz kräftig anschieben, dann normal regeln
                 ch.ZeroStopped = false;
-                ch.KickUntil = DateTime.Now.AddSeconds(3);
-                ch.RestartedAt = DateTime.Now;
+                ch.KickUntil = Uhr.Now.AddSeconds(3);
+                ch.RestartedAt = Uhr.Now;
             }
             // Steht der Lüfter, obwohl er laufen soll (z. B. Leistung unter der Anlauf-Grenze), kurz anschieben
-            if (DateTime.Now >= ch.KickUntil && next > 0 && !ch.Cfg.NoTachSignal && ch.Rpm?.Value is float rr && rr < 100
-                && ch.Cfg.StartPercent is float st0 && next < st0 && (DateTime.Now - ch.RestartedAt).TotalSeconds > 6)
+            if (Uhr.Now >= ch.KickUntil && next > 0 && !ch.Cfg.NoTachSignal && ch.Rpm?.Value is float rr && rr < 100
+                && ch.Cfg.StartPercent is float st0 && next < st0 && (Uhr.Now - ch.RestartedAt).TotalSeconds > 6)
             {
                 if (++ch.LowStallTicks >= 3)
                 {
                     // Hat er schon einmal mit dieser Leistung gestanden: Untergrenze etwas anheben (lernt nach)
-                    if ((DateTime.Now - ch.RestartedAt).TotalSeconds < 60 && RunFloor(ch) is float fl0)
+                    if ((Uhr.Now - ch.RestartedAt).TotalSeconds < 60 && RunFloor(ch) is float fl0)
                     {
                         ch.Cfg.StopPercent = Math.Min(st0, fl0 + 4);
                         _s.Save();
                     }
-                    ch.KickUntil = DateTime.Now.AddSeconds(3);
-                    ch.RestartedAt = DateTime.Now;
+                    ch.KickUntil = Uhr.Now.AddSeconds(3);
+                    ch.RestartedAt = Uhr.Now;
                     ch.LowStallTicks = 0;
                 }
             }
             else ch.LowStallTicks = 0;
-            if (DateTime.Now < ch.KickUntil)
+            if (Uhr.Now < ch.KickUntil)
             {
                 // nur so viel wie zum Anlaufen nötig, danach regelt er wieder bis zur Untergrenze herunter
                 next = Math.Max(next, Math.Min(max, (ch.Cfg.StartPercent ?? 30f) + 8f));
@@ -2001,12 +2247,13 @@ sealed class FanController
             else ch.ReadbackMismatchTicks = 0;
             if (ch.ReadbackMismatchTicks >= 20)
             {
-                ch.NotControllable = true;
+                GiveUp(ch, faulted: false);
                 SafeDefault(ch);
                 return;
             }
         }
 
+        if (Math.Abs(now - ch.SteadyPct) < 1.5f) ch.SteadyTicks++; else { ch.SteadyPct = now; ch.SteadyTicks = 0; }
         if (ch.Rpm?.Value is not float rpm) return;
         // Kein Drehzahlsignal (zeigt immer 0): Reaktion lässt sich nicht an der Drehzahl ablesen.
         // Wirkung wird stattdessen über die Temperatur gemessen (Smart-Automatik) – nicht als „nicht steuerbar“ werten.
@@ -2014,7 +2261,7 @@ sealed class FanController
 
         if (ch.TestStart is DateTime start)
         {
-            if ((DateTime.Now - start).TotalSeconds < 12) return;
+            if ((Uhr.Now - start).TotalSeconds < 12) return;
             ch.TestToPct = now;   // tatsächliche Änderung bis jetzt
             float dir = Math.Sign(ch.TestToPct - ch.TestFromPct);
             float change = (rpm - ch.TestStartRpm) * dir;
@@ -2026,7 +2273,7 @@ sealed class FanController
             if (reacted) ch.TestFailures = 0;
             else if (++ch.TestFailures >= needed)
             {
-                ch.NotControllable = true;
+                GiveUp(ch, faulted: false);
                 SafeDefault(ch);
             }
             ch.TestStart = null;
@@ -2039,7 +2286,7 @@ sealed class FanController
         if (ch.LastTestedPct < 0) { ch.LastTestedPct = now; ch.TestStartRpm = rpm; return; }
         if (Math.Abs(now - ch.LastTestedPct) >= 25)
         {
-            ch.TestStart = DateTime.Now;
+            ch.TestStart = Uhr.Now;
             ch.TestFromPct = ch.LastTestedPct;
             ch.TestToPct = now;
             // TestStartRpm bleibt die Drehzahl vom Ausgangspunkt
@@ -2123,8 +2370,20 @@ sealed class FanController
         var cfg = ch.Cfg;
         float e = T - target;
 
-        float load = Load(c) ?? 0f;
+        // Auslastung geglättet und mit Spielraum an den Stufengrenzen: kurze Lastspitzen (Browser, Hintergrunddienste)
+        // lassen die Lüfter nicht mehr hin- und herspringen, echte Last kommt nach wenigen Sekunden an
+        float rawLoad = Load(c) ?? 0f;
+        st.Load = st.Load is float ls ? ls + (rawLoad > ls ? 0.25f : 0.08f) * (rawLoad - ls) : rawLoad;
+        float load = st.Load.Value;
         int bucket = Math.Clamp((int)(load / 10f), 0, 10);
+        if (st.LastBucket >= 0 && Math.Abs(bucket - st.LastBucket) == 1)
+        {
+            float edge = Math.Max(bucket, st.LastBucket) * 10f;
+            if (Math.Abs(load - edge) < 2f) bucket = st.LastBucket;
+        }
+        // Anstieg in °C pro Sekunde (geglättet): steigt es zügig auf das Ziel zu, schon vorher etwas zulegen
+        if (st.Before is float tb) st.Slope += 0.15f * (T - tb - st.Slope);
+        st.Before = T;
         var table = cfg.LearnedFor(p.Profile, c);
 
         // Wie stark kühlt dieser Lüfter dieses Bauteil überhaupt?
@@ -2148,6 +2407,7 @@ sealed class FanController
 
         float kp = weak ? cfg.Kp * 0.25f : cfg.Kp;
         float output = basePct + kp * e + st.Integral;
+        if (!weak && e > -8f && st.Slope > 0.05f) output += Math.Min(12f, st.Slope * 20f);
 
         // Anti-Windup
         if ((output >= 100 && e > 0) || (output <= p.MinPercent && e < 0))
@@ -2156,7 +2416,7 @@ sealed class FanController
         // --- Lernen 0: Wirkung messen ---
         // (für alle angehakten Bauteile – egal, wer gerade die Drehzahl bestimmt)
         // Nach 60 s bei gleicher Last: Wie viel kühler/wärmer ist das Bauteil, seit sich die Leistung geändert hat?
-        var now = DateTime.Now;
+        var now = Uhr.Now;
         if (st.SnapTime is null || st.SnapBucket != bucket)
         {
             st.SnapTime = now; st.SnapT = T; st.SnapOut = ch.Output; st.SnapBucket = bucket;

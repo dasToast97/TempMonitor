@@ -20,6 +20,8 @@ interface IRgbTarget
     string[] SegmentNames => Segments.Length == 1 ? new[] { "" } : Enumerable.Range(1, Segments.Length).Select(i => $"Abschnitt {i}").ToArray();
     /// Dauerhafte Kennung eines Abschnitts (für Gruppen)
     string SegmentKey(int i) => $"{Id}#{i}";
+    /// Höchstens so viele Bilder pro Sekunde verträgt das Gerät
+    int MaxFps => 40;
     void Begin();
     bool Write(IReadOnlyList<Color[]> segments);
     void End();
@@ -80,8 +82,9 @@ sealed class PolychromeTarget : IRgbTarget
             if (!_dev.SetZone(z, 0x01, c, 50))
             {
                 if (++_errors <= 20) RgbSettings.Log($"Mainboard {z.Name}: Senden fehlgeschlagen ({_dev.LastError})");
-                continue;
+                return false;
             }
+            _errors = 0;
             _last[z.Index] = c;
         }
         return true;
@@ -92,289 +95,6 @@ sealed class PolychromeTarget : IRgbTarget
         if (_direct) _dev.ExitDirect();
         _direct = false;
     }
-}
-
-// ---------------------------------------------------------------------------
-// OpenRGB: über dessen SDK-Server (Port 6742) alle Geräte, die OpenRGB kennt
-// Protokoll-Version 1: Kopf "ORGB" + Geräte-ID + Paket-ID + Größe (je 4 Byte, little endian)
-// ---------------------------------------------------------------------------
-sealed class OpenRgbClient : IDisposable
-{
-    const uint ReqCount = 0, ReqData = 1, ReqVersion = 40, SetName = 50, UpdateLeds = 1050, SetCustomMode = 1100;
-
-    TcpClient? _tcp;
-    NetworkStream? _net;
-    readonly object _gate = new();
-    uint _proto;
-    public List<OpenRgbDevice> Devices { get; } = new();
-    public bool Connected => _tcp?.Connected == true;
-    /// OpenRGB meldet eine geänderte Geräteliste (Nummern können sich verschieben) -> neu einlesen
-    public volatile bool NeedsRefresh;
-    const uint DeviceListUpdated = 100;
-    Thread? _reader;
-    public string Status { get; private set; } = "nicht verbunden";
-
-    public sealed class OpenRgbDevice
-    {
-        public uint Index;
-        public string Name = "";
-        public int Type;
-        public List<(string Name, int Leds, int Min, int Max)> Zones = new();
-        /// Hat Zonen, deren LED-Anzahl man einstellen muss (z. B. ARGB-Controller wie Nollie: Kanäle starten oft mit 0 LEDs)
-        public bool Resizable => Zones.Any(z => z.Max > z.Min);
-        public int TotalLeds;
-    }
-
-    public bool Connect()
-    {
-        try
-        {
-            Dispose();
-            var tcp = new TcpClient { NoDelay = true, ReceiveTimeout = 2000, SendTimeout = 2000 };
-            var task = tcp.ConnectAsync("127.0.0.1", 6742);
-            // Fehler beim Verbinden (OpenRGB läuft nicht) still abfangen – sonst meldet .NET später einen Fehler
-            task.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-            if (!task.Wait(600) || !tcp.Connected) { tcp.Dispose(); Status = "OpenRGB läuft nicht (oder SDK-Server aus)"; return false; }
-            _tcp = tcp;
-            _net = tcp.GetStream();
-            Send(0, SetName, Encoding.ASCII.GetBytes("Toast Temperatur\0"));
-            Send(0, ReqVersion, BitConverter.GetBytes(1u));
-            var v = Receive(ReqVersion, 1500);
-            _proto = v != null && v.Length >= 4 ? Math.Min(1u, BitConverter.ToUInt32(v, 0)) : 0;
-            Send(0, ReqCount, Array.Empty<byte>());
-            var c = Receive(ReqCount, 2000) ?? throw new IOException("keine Antwort");
-            uint count = BitConverter.ToUInt32(c, 0);
-            Devices.Clear();
-            for (uint i = 0; i < count; i++)
-            {
-                Send(i, ReqData, _proto >= 1 ? BitConverter.GetBytes(_proto) : Array.Empty<byte>());
-                var d = Receive(ReqData, 4000);
-                if (d == null) continue;
-                var dev = Parse(d, i);
-                if (dev != null && dev.TotalLeds > 0) Devices.Add(dev);
-            }
-            Status = $"verbunden · {Devices.Count} Geräte";
-            NeedsRefresh = false;
-            // Ab jetzt eingehende Meldungen mitlesen (sonst läuft der Puffer voll und Änderungen gehen unter)
-            var myNet = _net;
-            _reader = new Thread(() => ReadLoop(myNet)) { IsBackground = true, Name = "OpenRGB-Lesen" };
-            _reader.Start();
-            RgbSettings.Log($"OpenRGB: Protokoll {_proto}, Geräte: " + string.Join(", ", Devices.Select(x => $"{x.Name} ({x.TotalLeds} LEDs)")));
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Status = "Fehler: " + ex.Message;
-            RgbSettings.Log("OpenRGB: " + ex.Message);
-            Dispose();
-            return false;
-        }
-    }
-
-    void Send(uint dev, uint id, byte[] payload)
-    {
-        lock (_gate)
-        {
-            var net = _net ?? throw new IOException("nicht verbunden");
-            var h = new byte[16];
-            Encoding.ASCII.GetBytes("ORGB").CopyTo(h, 0);
-            BitConverter.GetBytes(dev).CopyTo(h, 4);
-            BitConverter.GetBytes(id).CopyTo(h, 8);
-            BitConverter.GetBytes((uint)payload.Length).CopyTo(h, 12);
-            net.Write(h, 0, 16);
-            if (payload.Length > 0) net.Write(payload, 0, payload.Length);
-        }
-    }
-
-    /// Antwort mit dieser Paket-ID lesen; andere Pakete (z. B. Geräteliste geändert) überspringen
-    byte[]? Receive(uint id, int timeoutMs)
-    {
-        var net = _net!;
-        var until = DateTime.Now.AddMilliseconds(timeoutMs);
-        while (DateTime.Now < until)
-        {
-            net.ReadTimeout = Math.Max(100, (int)(until - DateTime.Now).TotalMilliseconds);
-            var h = ReadExact(net, 16);
-            if (h == null) return null;
-            if (Encoding.ASCII.GetString(h, 0, 4) != "ORGB") throw new IOException("ungültige Antwort");
-            uint pid = BitConverter.ToUInt32(h, 8), size = BitConverter.ToUInt32(h, 12);
-            var data = size > 0 ? ReadExact(net, (int)size) : Array.Empty<byte>();
-            if (pid == id) return data;
-        }
-        return null;
-    }
-
-    void ReadLoop(NetworkStream? net)
-    {
-        if (net == null) return;
-        try
-        {
-            net.ReadTimeout = Timeout.Infinite;
-            while (_net == net)
-            {
-                var h = ReadExact(net, 16);
-                if (h == null) break;
-                uint pid = BitConverter.ToUInt32(h, 8), size = BitConverter.ToUInt32(h, 12);
-                if (size > 0 && ReadExact(net, (int)Math.Min(size, 1 << 24)) == null) break;
-                if (pid == DeviceListUpdated)
-                {
-                    NeedsRefresh = true;
-                    RgbSettings.Log("OpenRGB: Geräteliste geändert – lese neu ein");
-                }
-            }
-        }
-        catch { }
-        if (_net == net) NeedsRefresh = true;   // Verbindung weg -> neu verbinden
-    }
-
-    static byte[]? ReadExact(NetworkStream s, int n)
-    {
-        var b = new byte[n];
-        int got = 0;
-        try
-        {
-            while (got < n)
-            {
-                int r = s.Read(b, got, n - got);
-                if (r <= 0) return null;
-                got += r;
-            }
-        }
-        catch (IOException) { return null; }
-        return b;
-    }
-
-    OpenRgbDevice? Parse(byte[] d, uint index)
-    {
-        try
-        {
-            int p = 4;   // data_size
-            int I32() { int v = BitConverter.ToInt32(d, p); p += 4; return v; }
-            ushort U16() { ushort v = BitConverter.ToUInt16(d, p); p += 2; return v; }
-            string Str() { int len = U16(); string s = len > 0 ? Encoding.UTF8.GetString(d, p, Math.Max(0, len - 1)) : ""; p += len; return s; }
-
-            var dev = new OpenRgbDevice { Index = index };
-            dev.Type = I32();
-            dev.Name = Str();
-            if (_proto >= 1) Str();          // vendor
-            Str(); Str(); Str(); Str();      // description, version, serial, location
-            int modes = U16();
-            I32();                           // active_mode
-            for (int m = 0; m < modes; m++)
-            {
-                Str();
-                p += 4 * 9;                  // value, flags, speed min/max, colors min/max, speed, direction, color_mode
-                int nc = U16();
-                p += 4 * nc;
-            }
-            int zones = U16();
-            for (int z = 0; z < zones; z++)
-            {
-                string zn = Str();
-                I32();                       // type
-                int min = I32(), max = I32();
-                int cnt = I32();
-                int matrix = U16();
-                p += matrix;
-                dev.Zones.Add((zn, cnt, min, max));
-            }
-            dev.TotalLeds = U16();
-            return dev;
-        }
-        catch { return null; }
-    }
-
-    const uint ResizeZoneId = 1000;
-
-    /// LED-Anzahl einer Zone setzen (z. B. Kanal eines ARGB-Controllers) – danach Geräteliste neu einlesen
-    public bool ResizeZone(OpenRgbDevice dev, int zone, int size)
-    {
-        try
-        {
-            var buf = new byte[8];
-            BitConverter.GetBytes(zone).CopyTo(buf, 0);
-            BitConverter.GetBytes(size).CopyTo(buf, 4);
-            Send(dev.Index, ResizeZoneId, buf);
-            NeedsRefresh = true;
-            RgbSettings.Log($"OpenRGB: {dev.Name} Zone {zone} auf {size} LEDs gesetzt");
-            return true;
-        }
-        catch { return false; }
-    }
-
-    public void CustomMode(OpenRgbDevice dev)
-    {
-        try { Send(dev.Index, SetCustomMode, Array.Empty<byte>()); } catch { }
-    }
-
-    public bool Write(OpenRgbDevice dev, Color[] colors)
-    {
-        if (NeedsRefresh) return true;   // Nummern evtl. verschoben: nichts an falsche Geräte schicken
-        try
-        {
-            int n = dev.TotalLeds;
-            var buf = new byte[4 + 2 + 4 * n];
-            BitConverter.GetBytes((uint)buf.Length).CopyTo(buf, 0);
-            BitConverter.GetBytes((ushort)n).CopyTo(buf, 4);
-            for (int i = 0; i < n; i++)
-            {
-                var c = i < colors.Length ? colors[i] : Color.Black;
-                buf[6 + i * 4] = c.R; buf[7 + i * 4] = c.G; buf[8 + i * 4] = c.B;
-            }
-            Send(dev.Index, UpdateLeds, buf);
-            return true;
-        }
-        catch { return false; }
-    }
-
-    public void Dispose()
-    {
-        var n = _net;
-        _net = null;
-        try { n?.Dispose(); } catch { }
-        try { _tcp?.Dispose(); } catch { }
-        _net = null;
-        _tcp = null;
-    }
-}
-
-sealed class OpenRgbTarget : IRgbTarget
-{
-    readonly OpenRgbClient _client;
-    readonly OpenRgbClient.OpenRgbDevice _dev;
-    public OpenRgbClient.OpenRgbDevice Device => _dev;
-    public OpenRgbClient Client => _client;
-    public OpenRgbTarget(OpenRgbClient client, OpenRgbClient.OpenRgbDevice dev) { _client = client; _dev = dev; }
-    public string Id => "openrgb:" + _dev.Name;
-    public string Name => _dev.Name;
-    public string Kind => "OpenRGB";
-    public int[] Segments
-    {
-        get
-        {
-            var z = _dev.Zones.Where(x => x.Leds > 0).Select(x => x.Leds).ToArray();
-            return z.Length > 0 ? z : new[] { _dev.TotalLeds };
-        }
-    }
-    public string[] SegmentNames
-    {
-        get
-        {
-            var z = _dev.Zones.Where(x => x.Leds > 0).Select(x => x.Name).ToArray();
-            return z.Length > 1 ? z : new[] { "" };
-        }
-    }
-    public string SegmentKey(int i) { var z = _dev.Zones.Where(x => x.Leds > 0).ToList(); return i < z.Count ? $"{Id}#{z[i].Name}" : $"{Id}#{i}"; }
-    DateTime _lastMode = DateTime.MinValue;
-    public void Begin() { _client.CustomMode(_dev); _lastMode = DateTime.Now; }
-    public bool Write(IReadOnlyList<Color[]> s)
-    {
-        if (!_client.Connected) return false;
-        // Manche Geräte fallen nach einem Neustart/Standby aus dem Direktmodus -> alle 10 s erneut setzen
-        if ((DateTime.Now - _lastMode).TotalSeconds >= 10) Begin();
-        return _client.Write(_dev, s.SelectMany(x => x).ToArray());
-    }
-    public void End() { }
 }
 
 // ---------------------------------------------------------------------------
@@ -412,11 +132,11 @@ sealed class OasisLedTarget : IRgbTarget
 // Laptop-Tastatur mit ITE-829x-Controller (048d:8910, z. B. XMG/TUXEDO mit Einzeltasten-RGB)
 // Feature-Bericht CC <cmd> <d0..d3>: 0x09 = Helligkeit (0–10), 0x01 = Taste (id = Zeile<<5 | Spalte) R G B
 // ---------------------------------------------------------------------------
-sealed class IteKeyboardTarget : IRgbTarget, IDisposable
+sealed class IteKeyboardTarget : IRgbTarget, IReconnect, IDisposable
 {
     const int Rows = 6, Cols = 20;
-    readonly SafeFileHandle _h;
-    readonly int _len;
+    SafeFileHandle _h;
+    int _len;
     readonly Color[] _last = new Color[Rows * Cols];
     bool _first = true;
 
@@ -425,11 +145,22 @@ sealed class IteKeyboardTarget : IRgbTarget, IDisposable
 
     IteKeyboardTarget(SafeFileHandle h, int len) { _h = h; _len = len; }
 
+    static (SafeFileHandle Handle, int FeatureLength, string Path)? Open() => Hid.OpenFeature(0x048D, new ushort[] { 0x8910 }, 6);
+
+    public bool Reconnect()
+    {
+        _h.Dispose();
+        if (Open() is not { } r) return false;
+        (_h, _len) = (r.Handle, r.FeatureLength);
+        return true;
+    }
+    public void Abort() => Hid.Cancel(_h);
+
     public static IteKeyboardTarget? Probe()
     {
         try
         {
-            var r = Hid.OpenFeature(0x048D, new ushort[] { 0x8910 }, 6);
+            var r = Open();
             if (r == null) return null;
             RgbSettings.Log($"Tastatur ITE 829x gefunden ({r.Value.Path})");
             return new IteKeyboardTarget(r.Value.Handle, r.Value.FeatureLength);
@@ -475,11 +206,11 @@ sealed class IteKeyboardTarget : IRgbTarget, IDisposable
 // Feature-Bericht (8 Byte): 08 02 33 00 <Helligkeit 0–50> 00 00 00 = Benutzermodus,
 // 16 00 <Zeile> … = Zeile wählen, danach Ausgabebericht 00 00 B×21 G×21 R×21. 6 Zeilen × 21 Spalten.
 // ---------------------------------------------------------------------------
-sealed class Ite8291Keyboard : IRgbTarget, IDisposable
+sealed class Ite8291Keyboard : IRgbTarget, IReconnect, IDisposable
 {
     const int Rows = 6, Cols = 21;
-    readonly SafeFileHandle _h;
-    readonly int _feat, _out;
+    SafeFileHandle _h;
+    int _feat, _out;
     readonly byte[][] _lastRows = new byte[Rows][];
     bool _first = true;
     int _fails;
@@ -489,18 +220,34 @@ sealed class Ite8291Keyboard : IRgbTarget, IDisposable
 
     Ite8291Keyboard(SafeFileHandle h, int feat, int outLen) { _h = h; _feat = feat; _out = outLen; }
 
+    static (SafeFileHandle Handle, int FeatureLength, int OutLength, string Path)? Open()
+    {
+        foreach (ushort pid in new ushort[] { 0x600B, 0x6004, 0x6006, 0xCE00 })
+        {
+            var r = Hid.OpenUsage(0x048D, pid, 0xFF03);
+            if (r == null) continue;
+            if (r.Value.FeatureLength >= 9 && r.Value.OutLength >= 65) return r;
+            r.Value.Handle.Dispose();
+        }
+        return null;
+    }
+
+    public bool Reconnect()
+    {
+        _h.Dispose();
+        if (Open() is not { } r) return false;
+        (_h, _feat, _out) = (r.Handle, r.FeatureLength, r.OutLength);
+        return true;
+    }
+    public void Abort() => Hid.Cancel(_h);
+
     public static Ite8291Keyboard? Probe()
     {
         try
         {
-            foreach (ushort pid in new ushort[] { 0x600B, 0x6004, 0x6006, 0xCE00 })
-            {
-                var r = Hid.OpenUsage(0x048D, pid, 0xFF03);
-                if (r == null) continue;
-                if (r.Value.FeatureLength < 9 || r.Value.OutLength < 65) { r.Value.Handle.Dispose(); continue; }
-                RgbSettings.Log($"Tastatur ITE 8291 gefunden (048D:{pid:X4}, Feature {r.Value.FeatureLength}, Out {r.Value.OutLength})");
-                return new Ite8291Keyboard(r.Value.Handle, r.Value.FeatureLength, r.Value.OutLength);
-            }
+            if (Open() is not { } r) return null;
+            RgbSettings.Log($"Tastatur ITE 8291 gefunden (Feature {r.FeatureLength}, Out {r.OutLength})");
+            return new Ite8291Keyboard(r.Handle, r.FeatureLength, r.OutLength);
         }
         catch (Exception ex) { RgbSettings.Log("ITE 8291: " + ex.Message); }
         return null;
@@ -523,6 +270,7 @@ sealed class Ite8291Keyboard : IRgbTarget, IDisposable
         bool ok = Feature(0x08, 0x02, 0x33, 0x00, 50, 0x00, 0x00, 0x00);
         if (!ok) RgbSettings.Log($"ITE 8291: Benutzermodus abgelehnt (Fehler {Marshal.GetLastWin32Error()})");
         _first = true;
+        _fails = 0;
         Array.Clear(_lastRows);
     }
 
@@ -545,7 +293,7 @@ sealed class Ite8291Keyboard : IRgbTarget, IDisposable
             if (!Feature(0x16, 0x00, (byte)row, 0, 0, 0, 0, 0) || !WriteFile(_h, buf, buf.Length, out _, IntPtr.Zero))
             {
                 if (++_fails == 1) RgbSettings.Log($"ITE 8291: Schreiben fehlgeschlagen (Fehler {Marshal.GetLastWin32Error()})");
-                return _fails < 50;
+                return false;   // der Arbeiter verbindet nach mehreren Fehlern neu
             }
             _lastRows[row] = buf;
         }
@@ -572,11 +320,11 @@ sealed class Ite8291Keyboard : IRgbTarget, IDisposable
 // Protokoll wie OpenRGB (NollieController): 65-Byte-Berichte, Byte 1 = Paket + Kanal × 6, danach 21 LEDs als G,R,B;
 // zum Schluss Byte 1 = 0xFF = „anzeigen“.
 // ---------------------------------------------------------------------------
-sealed class NollieTarget : IRgbTarget, IDisposable
+sealed class NollieTarget : IRgbTarget, IReconnect, IDisposable
 {
     public const int Channels = 8, MaxLeds = 126, PerPacket = 21, PacketsPerChannel = 6;
-    readonly SafeFileHandle _h;
-    readonly int _out;
+    SafeFileHandle _h;
+    int _out;
     readonly Func<IReadOnlyList<int>> _leds;
     readonly string _model;
     byte[][]? _last;
@@ -587,20 +335,40 @@ sealed class NollieTarget : IRgbTarget, IDisposable
 
     NollieTarget(SafeFileHandle h, int outLen, string model, Func<IReadOnlyList<int>> leds) { _h = h; _out = outLen; _model = model; _leds = leds; }
 
+    static (SafeFileHandle Handle, int Out, string Model, bool Os2, string Path)? Open()
+    {
+        // 16D2 = Nollie, 16D5 = Nollie mit OS2-Firmware; 1F01 = Nollie 8, 2A08 = Nollie 8 (OS2.1)
+        foreach (var (vid, pid, name) in new (ushort, ushort, string)[] { (0x16D2, 0x1F01, "Nollie 8"), (0x16D5, 0x1F01, "Nollie 8 (OS2)"), (0x16D5, 0x2A08, "Nollie 8 (OS2.1)") })
+        {
+            if (Hid.OpenUsage(vid, pid, 0xFF00) is not { } r) continue;
+            if (r.OutLength >= 65) return (r.Handle, r.OutLength, name, vid == 0x16D5, r.Path);
+            RgbSettings.Log($"{name}: Bericht zu klein ({r.OutLength})");
+            r.Handle.Dispose();
+        }
+        return null;
+    }
+
+    public bool Reconnect()
+    {
+        lock (_io)
+        {
+            _h.Dispose();
+            if (Open() is not { } r) return false;
+            (_h, _out) = (r.Handle, r.Out);
+            _last = null;
+            return true;
+        }
+    }
+    public void Abort() => Hid.Cancel(_h);
+
     public static NollieTarget? Probe(Func<IReadOnlyList<int>> leds)
     {
         try
         {
-            // 16D2 = Nollie, 16D5 = Nollie mit OS2-Firmware; 1F01 = Nollie 8, 2A08 = Nollie 8 (OS2.1), 
-            foreach (var (vid, pid, name) in new (ushort, ushort, string)[] { (0x16D2, 0x1F01, "Nollie 8"), (0x16D5, 0x1F01, "Nollie 8 (OS2)"), (0x16D5, 0x2A08, "Nollie 8 (OS2.1)") })
-            {
-                var r = Hid.OpenUsage(vid, pid, 0xFF00);
-                if (r == null) continue;
-                if (r.Value.OutLength < 65) { RgbSettings.Log($"{name}: Bericht zu klein ({r.Value.OutLength})"); r.Value.Handle.Dispose(); continue; }
-                RgbSettings.Log($"{name} gefunden ({vid:X4}:{pid:X4}, Out {r.Value.OutLength}) – wird direkt gesteuert");
-                if (vid == 0x16D5) { string path = r.Value.Path; Task.Run(() => LogInfo(path, name)); }
-                return new NollieTarget(r.Value.Handle, r.Value.OutLength, name, leds) { SupportsMemory = vid == 0x16D5 };
-            }
+            if (Open() is not { } r) return null;
+            RgbSettings.Log($"{r.Model} gefunden (Out {r.Out}) – wird direkt gesteuert");
+            if (r.Os2) Task.Run(() => LogInfo(r.Path, r.Model));
+            return new NollieTarget(r.Handle, r.Out, r.Model, leds) { SupportsMemory = r.Os2 };
         }
         catch (Exception ex) { RgbSettings.Log("Nollie: " + ex.Message); }
         return null;
@@ -709,7 +477,7 @@ sealed class NollieTarget : IRgbTarget, IDisposable
         var act = Active();
         // Alle Pakete bauen, unveränderte weglassen (spart USB-Last); alle 2 s trotzdem alles senden
         bool full = _last == null || (DateTime.Now - _lastFull).TotalSeconds >= 2;
-        _last ??= new byte[Channels * PacketsPerChannel][];
+        var sent = _last ??= new byte[Channels * PacketsPerChannel][];
         bool any = false, ok = true;
         for (int i = 0; i < act.Length && i < s.Count; i++)
         {
@@ -729,9 +497,9 @@ sealed class NollieTarget : IRgbTarget, IDisposable
                     buf[2 + k * 3] = c.G; buf[3 + k * 3] = c.R; buf[4 + k * 3] = c.B;
                 }
                 int slot = ch * PacketsPerChannel + p;
-                if (!full && _last[slot] is byte[] prev && prev.AsSpan().SequenceEqual(buf)) continue;
-                ok &= Send(buf);
-                _last[slot] = buf;
+                if (!full && sent[slot] is byte[] prev && prev.AsSpan().SequenceEqual(buf)) continue;
+                if (!Send(buf)) return false;   // beim nächsten Bild noch einmal senden
+                sent[slot] = buf;
                 any = true;
             }
         }
@@ -749,10 +517,10 @@ sealed class NollieTarget : IRgbTarget, IDisposable
     public void Dispose() => _h.Dispose();
 }
 
-sealed class Ite8291Lightbar : IRgbTarget, IDisposable
+sealed class Ite8291Lightbar : IRgbTarget, IReconnect, IDisposable
 {
-    readonly SafeFileHandle _h;
-    readonly int _feat;
+    SafeFileHandle _h;
+    int _feat;
     Color? _last;
     DateTime _lastSend;
     bool _logged;
@@ -761,13 +529,28 @@ sealed class Ite8291Lightbar : IRgbTarget, IDisposable
 
     Ite8291Lightbar(SafeFileHandle h, int feat) { _h = h; _feat = feat; }
 
+    static (SafeFileHandle Handle, int FeatureLength, int OutLength, string Path)? Open()
+    {
+        var r = Hid.OpenUsage(0x048D, 0x7001, 0xFF03);
+        if (r is { FeatureLength: < 9 }) { r.Value.Handle.Dispose(); return null; }
+        return r;
+    }
+
+    public bool Reconnect()
+    {
+        _h.Dispose();
+        if (Open() is not { } r) return false;
+        (_h, _feat) = (r.Handle, r.FeatureLength);
+        return true;
+    }
+    public void Abort() => Hid.Cancel(_h);
+
     public static Ite8291Lightbar? Probe()
     {
         try
         {
-            var r = Hid.OpenUsage(0x048D, 0x7001, 0xFF03);
+            var r = Open();
             if (r == null) return null;
-            if (r.Value.FeatureLength < 9) { r.Value.Handle.Dispose(); return null; }
             RgbSettings.Log("Lichtleiste ITE 8291 gefunden (048D:7001)");
             return new Ite8291Lightbar(r.Value.Handle, r.Value.FeatureLength);
         }
@@ -795,8 +578,10 @@ sealed class Ite8291Lightbar : IRgbTarget, IDisposable
         if ((DateTime.Now - _lastSend).TotalMilliseconds < 60) return true;
         bool ok = Feature(0x14, 0x00, 0x01, c.R, c.G, c.B, 0, 0) && Feature(0x08, 0x02, 0x01, 0x05, 100, 0x01, 0x00, 0x00);
         if (!ok && !_logged) { _logged = true; RgbSettings.Log($"Lichtleiste: Befehl abgelehnt (Fehler {Marshal.GetLastWin32Error()})"); }
-        _last = c;
         _lastSend = DateTime.Now;
+        if (!ok) return false;   // nicht als gesendet merken – sonst blieb die Leiste auf der alten Farbe stehen
+        _logged = false;
+        _last = c;
         return true;
     }
 

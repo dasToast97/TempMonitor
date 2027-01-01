@@ -574,18 +574,41 @@ static class OverlayPicker
         DarkMode.TitleBar(f);
         var l = new Label { Text = text, AutoSize = true, Location = new Point(12, 12), ForeColor = Theme.Muted };
         var tb = new TextBox { Text = value, Location = new Point(12, 36), Width = 340, BackColor = Theme.CardHero, ForeColor = Theme.Text };
-        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(196, 70), Width = 75 };
-        var cancel = new Button { Text = "Abbrechen", DialogResult = DialogResult.Cancel, Location = new Point(277, 70), Width = 75 };
+        var ok = new FlatBtn { Text = "OK", DialogResult = DialogResult.OK, Location = new Point(196, 70), Width = 75 };
+        var cancel = new FlatBtn { Text = "Abbrechen", DialogResult = DialogResult.Cancel, Location = new Point(277, 70), Width = 75 };
         f.Controls.AddRange(new Control[] { l, tb, ok, cancel });
         f.AcceptButton = ok; f.CancelButton = cancel;
         return f.ShowDialog(owner) == DialogResult.OK ? tb.Text : null;
     }
 }
 
+/// Karte mit abgerundetem Rahmen
+class CardPanel : Panel
+{
+    public CardPanel()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        BackColor = Theme.Card;
+        Margin = new Padding(0, 0, 0, (int)(12 * Dpi.K(this)));
+    }
+
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Parent?.BackColor ?? Theme.Background);
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        using var p = Gfx.RoundRect(new Rectangle(0, 0, Width - 1, Height - 1), (int)(12 * Dpi.K(this)));
+        using var b = new SolidBrush(BackColor);
+        g.FillPath(b, p);
+        using var pen = new Pen(Theme.Border);
+        g.DrawPath(pen, p);
+    }
+}
+
 // ===========================================================================
 // Reiter "Einstellungen"
 // ===========================================================================
-sealed class SettingsCard : Panel
+sealed class SettingsCard : CardPanel
 {
     readonly float _k;
     int _y;
@@ -594,12 +617,61 @@ sealed class SettingsCard : Panel
     public SettingsCard(float k)
     {
         _k = k;
-        BackColor = Theme.Card;
-        _y = S(12);
-        Height = S(24);
+        _y = S(14);
+        Height = S(28);
+        Margin = new Padding(0, 0, 0, S(12));
     }
 
-    void Grow(int h) { _y += h; Height = _y + S(12); }
+    void Grow(int h) { Row(_y, h); _y += h; Reflow(); }
+
+    // Zeilen mit ihren Steuerelementen: bei schmalem Fenster bricht Text um und Felder rutschen in die nächste Zeile
+    readonly List<(int Top, int Height, List<(Control C, Rectangle B)> Items)> _rows = new();
+    int _seen;
+
+    void Row(int top, int h)
+    {
+        var items = Controls.Cast<Control>().Skip(_seen).Select(c => (c, new Rectangle(c.Left, c.Top - top, c.Width, c.Height))).ToList();
+        _seen = Controls.Count;
+        _rows.Add((top, h, items));
+    }
+
+    protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); if (!_flowing) Reflow(); }
+    bool _flowing;
+
+    void Reflow()
+    {
+        if (_rows == null) return;
+        _flowing = true;
+        SuspendLayout();
+        int y = S(14), w = Width <= S(60) ? S(900) : Width - S(28);
+        foreach (var (_, h, items) in _rows)
+        {
+            if (items.Count == 1 && items[0].C is Label { AutoSize: true } note && note.MaximumSize.Width > 0)
+            {
+                note.MaximumSize = new Size(Math.Min(w, S(900)), 0);
+                note.Location = new Point(S(14), y);
+                y += note.PreferredHeight + S(8);
+                continue;
+            }
+            int shift = 0, extra = 0, next = 0, free = 0;
+            foreach (var (c, b) in items)
+            {
+                // Beschriftung (Label) zusammen mit dem folgenden Feld umbrechen
+                int need = b.Width;
+                if (c is Label && next + 1 < items.Count) need = items[next + 1].B.Right - b.X;
+                if (b.X - shift + need > w + S(14) && b.X - shift > S(14)) { shift = b.X - S(14); extra += h; free = 0; }
+                if (b.X - shift < free) shift = b.X - free;   // Beschriftung breiter als berechnet: nach rechts schieben statt überdecken
+                int cw = c is Toggle ? Math.Min(c.PreferredSize.Width, w) : c.Width;
+                c.SetBounds(b.X - shift, y + b.Y + extra, cw, 0, BoundsSpecified.Location);
+                free = b.X - shift + (c is Label ? c.PreferredSize.Width : cw) + S(5);
+                next++;
+            }
+            y += h + extra;
+        }
+        if (Height != y + S(8)) Height = y + S(8);
+        ResumeLayout();
+        _flowing = false;
+    }
 
     public Label Note(string text, bool muted = true)
     {
@@ -615,11 +687,24 @@ sealed class SettingsCard : Panel
 
     public CheckBox Check(string text, bool value, Action<bool> set)
     {
-        var c = new CheckBox { Text = text, Checked = value, ForeColor = Theme.Text, AutoSize = true, UseMnemonic = false, Location = new Point(S(14), _y) };
+        var c = new Toggle { Text = text, Checked = value, ForeColor = Theme.Text, AutoSize = true, UseMnemonic = false, Location = new Point(S(14), _y) };
         c.CheckedChanged += (_, _) => set(c.Checked);
         Controls.Add(c);
         Grow(S(28));
         return c;
+    }
+
+    /// Kleiner Zustandstext rechts neben der letzten Zeile
+    public Label SideNote(string text)
+    {
+        var (top, h, items) = _rows[^1];
+        var last = items[^1];
+        int x = last.B.X + Math.Max(last.C.PreferredSize.Width, last.B.Width) + S(18);
+        var l = new Label { Text = text, ForeColor = Theme.Muted, AutoSize = true, UseMnemonic = false, Location = new Point(x, top + S(3)) };
+        Controls.Add(l);
+        _seen = Controls.Count;
+        items.Add((l, new Rectangle(x, S(3), S(190), S(20))));
+        return l;
     }
 
     /// Mehrere Zahlenfelder in einer Zeile: (Beschriftung, Wert, Min, Max, Einheit, Setzen)
@@ -684,7 +769,7 @@ sealed class SettingsCard : Panel
         var lbl = new Label { Text = label, ForeColor = Theme.Muted, AutoSize = true, Location = new Point(S(14), _y + S(4)) };
         Controls.Add(lbl);
         int x = S(14) + TextRenderer.MeasureText(label, lbl.Font).Width + S(8);
-        var c = new ComboBox
+        var c = new DarkCombo
         {
             DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
             BackColor = Theme.CardHero, ForeColor = Theme.Text, Location = new Point(x, _y), Width = S(220),
@@ -727,7 +812,7 @@ sealed class SettingsCard : Panel
             Controls.Add(n);
             x += n.Width + S(10);
         }
-        var c = new ComboBox
+        var c = new DarkCombo
         {
             DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
             BackColor = Theme.CardHero, ForeColor = Theme.Text, Location = new Point(x, _y), Width = S(170),
@@ -743,9 +828,8 @@ sealed class SettingsCard : Panel
     public void Space(int px) => Grow(S(px));
 }
 
-sealed class SettingsView : FlowLayoutPanel
+sealed class SettingsView : PagePanel
 {
-    readonly List<Control> _full = new();
     readonly Action _overlayChanged;
     readonly Action _restart;
     float K => Dpi.K(this);
@@ -761,43 +845,22 @@ sealed class SettingsView : FlowLayoutPanel
     {
         _overlayChanged = overlayChanged;
         _restart = restart;
-        AutoScroll = true;
-        BackColor = Theme.Background;
-        Padding = new Padding(S(12), S(6), S(12), S(12));
-        Resize += (_, _) => ResizeFull();
-        DarkMode.Use(this);
-        DarkMode.NoHorizontalScroll(this);
-        Build();
+        Refill(Build);
     }
 
     public void AddSection(string title, Color accent)
     {
-        var h = new SectionHeader(title, accent) { Height = S(40), Margin = new Padding(S(6), S(14), S(6), S(4)) };
-        AddFull(h);
+        BeginTab(title);
     }
 
     public SettingsCard AddCard()
     {
-        var c = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        var c = new SettingsCard(K);
         AddFull(c);
         return c;
     }
 
     public void AddFullControl(Control c) => AddFull(c);
-
-    void AddFull(Control c)
-    {
-        _full.Add(c);
-        Controls.Add(c);
-        SetFlowBreak(c, true);
-        ResizeFull();
-    }
-
-    void ResizeFull()
-    {
-        int w = DarkMode.FullWidth(this, S(16));
-        foreach (var c in _full) c.Width = w;
-    }
 
     static void OpenDir(string d)
     {
@@ -812,18 +875,7 @@ sealed class SettingsView : FlowLayoutPanel
     }
 
     /// Seite neu aufbauen (nach geändertem Speicherort)
-    void RebuildPage()
-    {
-        BeginInvoke(() =>
-        {
-            SuspendLayout();
-            foreach (Control c in Controls.Cast<Control>().ToList()) c.Dispose();
-            Controls.Clear();
-            _full.Clear();
-            Build();
-            ResumeLayout();
-        });
-    }
+    void RebuildPage() => BeginInvoke(() => Refill(Build));
 
     void ChangeDataFolder()
     {
@@ -877,7 +929,7 @@ sealed class SettingsView : FlowLayoutPanel
 
         // ----- Infobereich & Overlay -----
         // ----- Temperatur-Farben -----
-        AddSection("Temperatur-Farben", Theme.Warm);
+        AddSection("Farben", Theme.Warm);
         var tc = AddCard();
         tc.Note("Ab welcher Temperatur ein Wert als normal, warm oder heiß gilt – je Bauteil. Gilt überall: Übersicht, Detailseiten, Overlay, Infobereich.");
         void ColorRow()
@@ -928,7 +980,7 @@ sealed class SettingsView : FlowLayoutPanel
         t.Note("Auch per Rechtsklick auf das Overlay. Jeder Sensor ist wählbar, Reihenfolge und Namen frei.");
 
         // ----- Aufzeichnung & Autostart -----
-        AddSection("Aufzeichnung & Autostart", Color.FromArgb(45, 212, 191));
+        AddSection("Aufzeichnung & Start", Color.FromArgb(45, 212, 191));
         var a = AddCard();
         a.Check("Werte im Hintergrund aufzeichnen (CSV-Datei pro Tag in Dokumente\\Toast Temperatur)", s.LogEnabled, v => { s.LogEnabled = v; Save(); });
         a.Numbers(("Abstand zwischen zwei Messungen", (float)s.LogIntervalSeconds, 1, 60, "Sekunden", (Action<float>)(v => { s.LogIntervalSeconds = (int)v; Save(); })));
@@ -953,12 +1005,6 @@ sealed class SettingsView : FlowLayoutPanel
                 try { h(this); }
                 catch (Exception ex) { ErrorLog.Write("Einstellungen erweitern", ex); }
             }
-
-        // ----- Erweitert (zugeklappt): Sicherung, Diagnose, Logbuch -----
-        const string advText = "Erweiterte Einstellungen (Sicherung, Diagnose, Fehler-Logbuch)";
-        var fold = Fold.Header(advText, s.SettingsAdvanced, K);
-        AddFull(fold);
-        int advStart = Controls.Count;
 
         // ----- Speicherorte -----
         AddSection("Speicherorte", Color.FromArgb(56, 189, 248));
@@ -1009,12 +1055,11 @@ sealed class SettingsView : FlowLayoutPanel
                    ("Diagnose-Paket erstellen", () => BackupTools.Diagnose(FindForm())));
 
         // ----- Fehler-Logbuch -----
-        AddSection("Fehler-Logbuch", Theme.Muted);
         var f = AddCard();
+        f.Note("Fehler-Logbuch", muted: false);
         int n = ErrorLog.Count();
         f.Note(n == 0 ? "Bisher keine Einträge." : $"{n} Einträge. Bei Problemen die Datei öffnen und den Inhalt mitschicken.");
         f.Buttons(("Logbuch öffnen", ErrorLog.Open));
-        Fold.Bind(fold, advText, Controls.Cast<Control>().Skip(advStart).ToList(), s.SettingsAdvanced, v => { s.SettingsAdvanced = v; Save(); });
     }
 }
 
@@ -1023,7 +1068,7 @@ static class Fold
 {
     public static Button Header(string text, bool open, float k)
     {
-        var b = new Button
+        var b = new FlatBtn
         {
             Text = (open ? "▾" : "▸") + "  " + text,
             FlatStyle = FlatStyle.Flat, ForeColor = Theme.Muted, BackColor = Theme.Background,
@@ -1032,19 +1077,20 @@ static class Fold
             Cursor = Cursors.Hand, Font = new Font("Segoe UI Semibold", 10.5f), UseMnemonic = false,
         };
         b.FlatAppearance.BorderSize = 0;
-        b.FlatAppearance.MouseOverBackColor = Theme.Card;
         return b;
     }
 
     /// Alles, was nach dem Kopf eingefügt wurde, ein-/ausblenden (ohne die Seite neu aufzubauen)
     public static void Bind(Button header, string text, List<Control> content, bool open, Action<bool> save)
     {
-        foreach (var c in content) c.Visible = open;
+        foreach (var c in content) PagePanel.SetFolded(c, !open);
         header.Click += (_, _) =>
         {
             open = !open;
             header.Text = (open ? "▾" : "▸") + "  " + text;
-            foreach (var c in content) c.Visible = open;
+            header.Parent?.SuspendLayout();
+            foreach (var c in content) PagePanel.SetFolded(c, !open);
+            header.Parent?.ResumeLayout();
             save(open);
         };
     }
@@ -1162,7 +1208,7 @@ static class BackupTools
             foreach (var f in Directory.GetFiles(Dir, "*.json")) File.Copy(f, Path.Combine(old, Path.GetFileName(f)), true);
             foreach (var e in entries) e.ExtractToFile(Path.Combine(Dir, e.Name), overwrite: true);
             MessageBox.Show(owner, "Geladen. Toast Temperatur startet jetzt neu.", "Einstellungen laden", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            Application.Restart();
+            Program.Restart();
         }
         catch (Exception ex)
         {

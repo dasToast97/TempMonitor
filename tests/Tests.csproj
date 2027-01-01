@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Tests ohne Zusatzpakete: baut die Quelltexte des Programms mit erfundener Hardware zusammen und prüft sie.
+       Start unter Windows: siehe README, Abschnitt „Tests“ -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyName>ToastTests</AssemblyName>
+    <RootNamespace>TempMonitor</RootNamespace>
+    <StartupObject>TempMonitor.Tests</StartupObject>
+    <DefineConstants>$(DefineConstants);DEMO</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../*.cs;../dev/*.cs" />
+    <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />
+  </ItemGroup>
+
+</Project>

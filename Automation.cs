@@ -241,7 +241,7 @@ static class AutomationSettings
         var titles = Profiles.All.Select(p => p.Title).ToArray();
         int Index(FanProfile p) => Array.FindIndex(Profiles.All, i => i.Profile == p);
 
-        v.AddSection("Automatischer Profilwechsel", Color.FromArgb(250, 204, 21));
+        v.AddSection("Profil-Automatik", Color.FromArgb(250, 204, 21));
         var c = v.AddCard();
         c.Note("Wechselt das Lüfterprofil von selbst. Vorrang: Spiel → Programm-Regel → Leerlauf → Zeitplan. " +
                "Wählst du selbst ein Profil, gilt deine Wahl, bis das Spiel beendet ist bzw. der Zeitraum endet.");
@@ -310,7 +310,7 @@ static class AutomationSettings
 // ---------------------------------------------------------------------------
 // Zeitplan-Zeilen: von – bis, Profil, Wochentage
 // ---------------------------------------------------------------------------
-sealed class ScheduleEditor : Panel
+sealed class ScheduleEditor : CardPanel
 {
     readonly List<ScheduleRule> _rules;
     readonly Action _save;
@@ -335,7 +335,7 @@ sealed class ScheduleEditor : Panel
 
     ComboBox Combo(string[] items, int sel, int x, int y, int w)
     {
-        var c = new ComboBox
+        var c = new DarkCombo
         {
             DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
             BackColor = Theme.CardHero, ForeColor = Theme.Text, Location = new Point(x, y), Width = w,
@@ -381,7 +381,7 @@ sealed class ScheduleEditor : Panel
             for (int d = 0; d < 7; d++)
             {
                 int bit = 1 << d;
-                var cb = new CheckBox
+                var cb = new Toggle
                 {
                     Text = DayNames[d], Checked = (r.Days & bit) != 0, ForeColor = Theme.Text, AutoSize = true,
                     Location = new Point(x, y + S(2)), UseMnemonic = false,
@@ -460,7 +460,7 @@ sealed class GameListDialog : Form
         _games = Box(games, 16);
         _ignore = Box(ignore, 318);
 
-        var running = new ComboBox
+        var running = new DarkCombo
         {
             DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, ForeColor = Theme.Text,
             Location = new Point(16, 330), Width = 420,
@@ -472,7 +472,7 @@ sealed class GameListDialog : Form
 
         Button Btn(string t, int x, int y, int w)
         {
-            var b = new Button { Text = t, FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, ForeColor = Theme.Text, Location = new Point(x, y), Size = new Size(w, 30) };
+            var b = new FlatBtn { Text = t, FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, ForeColor = Theme.Text, Location = new Point(x, y), Size = new Size(w, 30) };
             b.FlatAppearance.BorderColor = Theme.Border;
             Controls.Add(b);
             return b;
@@ -512,8 +512,8 @@ static class Prompt
         DarkMode.TitleBar(f);
         var l = new Label { Text = label, ForeColor = Theme.Muted, Location = new Point(16, 14), AutoSize = true, UseMnemonic = false };
         var t = new TextBox { Text = value, BackColor = Theme.Card, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Location = new Point(16, 40), Width = 348 };
-        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, Location = new Point(168, 84), Size = new Size(95, 30) };
-        var no = new Button { Text = "Abbrechen", DialogResult = DialogResult.Cancel, FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, Location = new Point(269, 84), Size = new Size(95, 30) };
+        var ok = new FlatBtn { Text = "OK", DialogResult = DialogResult.OK, FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, Location = new Point(168, 84), Size = new Size(95, 30) };
+        var no = new FlatBtn { Text = "Abbrechen", DialogResult = DialogResult.Cancel, FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, Location = new Point(269, 84), Size = new Size(95, 30) };
         ok.FlatAppearance.BorderColor = no.FlatAppearance.BorderColor = Theme.Border;
         f.Controls.AddRange(new Control[] { l, t, ok, no });
         f.AcceptButton = ok;
@@ -525,7 +525,7 @@ static class Prompt
 // ---------------------------------------------------------------------------
 // Programm-Regeln: Programm -> Profil
 // ---------------------------------------------------------------------------
-sealed class AppRulesEditor : Panel
+sealed class AppRulesEditor : CardPanel
 {
     readonly List<AppRule> _rules;
     readonly Action _save;
@@ -548,7 +548,7 @@ sealed class AppRulesEditor : Panel
 
     ComboBox Combo(int x, int y, int w)
     {
-        var c = new ComboBox
+        var c = new DarkCombo
         {
             DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
             BackColor = Theme.CardHero, ForeColor = Theme.Text, Location = new Point(x, y), Width = w,
