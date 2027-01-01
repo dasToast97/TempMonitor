@@ -6,12 +6,11 @@ namespace TempMonitor;
 // ===========================================================================
 // Bereich "Lüfter": Profilauswahl, Zielwerte, eine Karte pro Lüfter, Sicherheit
 // ===========================================================================
-sealed class FanView : FlowLayoutPanel
+sealed class FanView : PagePanel
 {
     readonly FanController _ctl;
     readonly List<ProfileButton> _buttons = new();
     readonly List<FanCard> _cards = new();
-    readonly List<Control> _fullWidth = new();
     Label? _profileInfo;
     TargetsPanel? _targets;
     CalibrationPanel? _calib;
@@ -26,13 +25,7 @@ sealed class FanView : FlowLayoutPanel
     public FanView(FanController ctl)
     {
         _ctl = ctl;
-        AutoScroll = true;
-        BackColor = Theme.Background;
-        Padding = new Padding(S(12), S(6), S(12), S(12));
-        Resize += (_, _) => ResizeFullWidth();
-        DarkMode.Use(this);
-        DarkMode.NoHorizontalScroll(this);
-        Build();
+        Refill(Build);
     }
 
     /// Nach Gruppen-Änderungen alles neu aufbauen (Scroll-Position bleibt)
@@ -84,49 +77,34 @@ sealed class FanView : FlowLayoutPanel
         }
     }
 
-    public void Rebuild()
-    {
-        var pos = AutoScrollPosition;
-        Build();
-        AutoScrollPosition = new Point(-pos.X, -pos.Y);
-    }
+    public void Rebuild() => Refill(Build);
 
     void Build()
     {
-        SuspendLayout();
-        foreach (Control old in Controls.Cast<Control>().ToList()) old.Dispose();
-        Controls.Clear();
         _buttons.Clear();
         _cards.Clear();
-        _fullWidth.Clear();
 
         // ----- Profile -----
-        AddSection("Lüfter-Profil", Theme.Accent);
-        ProfileButton? last = null;
+        BeginTab("Lüfter");
         foreach (var p in Profiles.All)
         {
             var b = new ProfileButton(p) { Selected = p.Profile == _ctl.Profile };
             b.Click += (_, _) => SelectProfile(p.Profile);
             _buttons.Add(b);
             Controls.Add(b);
-            last = b;
         }
-        if (last != null) SetFlowBreak(last, true);
 
         _profileInfo = new Label
         {
             ForeColor = Theme.Muted,
             AutoSize = false,
-            Height = S(58),
-            Margin = new Padding(S(8), S(4), S(8), 0),
+            Height = S(44),
+            Margin = new Padding(S(2), S(2), S(2), S(2)),
             Font = new Font("Segoe UI", 9.5f),
             UseMnemonic = false,
         };
         AddFull(_profileInfo);
 
-        _targets = new TargetsPanel(_ctl) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
-        AddFull(_targets);
-        UpdateProfileInfo();
 
         // ----- Lüfter -----
         string count = _ctl.HiddenCount > 0
@@ -135,7 +113,7 @@ sealed class FanView : FlowLayoutPanel
         AddSection(count, Color.FromArgb(56, 189, 248));
         if (_ctl.Channels.Any(c => !c.IsGpu && !c.MonitorOnly && c.Ext == null))
         {
-            var wz = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+            var wz = new SettingsCard(K);
             wz.Note("Welcher Anschluss ist was? Der Assistent hält jeden Anschluss kurz an und fragt, was stehen geblieben ist.");
             wz.Buttons(("Lüfter-Assistent starten", () => _ = RunWizard()));
             AddFull(wz);
@@ -155,7 +133,7 @@ sealed class FanView : FlowLayoutPanel
         var warns = _ctl.BiosWarnings.ToList();
         if (warns.Count > 0)
         {
-            var bw = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+            var bw = new SettingsCard(K);
             foreach (var w in warns) bw.Note("⚠ " + w, muted: false);
             bw.Note("Solange Toast Temperatur läuft, regelt es diese Lüfter selbst. Beim Beenden bekommen sie eine sichere feste Leistung, " +
                     "damit sie bis zum nächsten Neustart nicht stehen.");
@@ -167,7 +145,7 @@ sealed class FanView : FlowLayoutPanel
             {
                 Text = "Keine steuerbaren Lüfter gefunden.\n\n" +
                        "•  Programm als Administrator starten\n" +
-                       "•  Treiber PawnIO installieren – nötig für Mainboard-Lüfter (Hinweis im Reiter „Temperaturen“)\n" +
+                       "•  Treiber PawnIO installieren – nötig für Mainboard-Lüfter (Hinweis in der Übersicht)\n" +
                        "•  Im BIOS die Lüfter auf „PWM“ bzw. „DC“ stellen, nicht auf „Full Speed“\n" +
                        "•  Hersteller-Programme (Armoury Crate, MSI Center, iCUE, Fan Xpert …) schließen,\n" +
                        "    sie können die Steuerung blockieren",
@@ -177,88 +155,42 @@ sealed class FanView : FlowLayoutPanel
                 Margin = new Padding(S(10), S(10), 0, 0),
             };
             Controls.Add(hint);
-            SetFlowBreak(hint, true);
         }
         else
         {
             // Gruppen zusammen anzeigen: erst die Gruppen (in Mitglieder-Reihenfolge), dann der Rest
             var ordered = _ctl.Settings.Groups.SelectMany(g => _ctl.MembersOf(g)).ToList();
             ordered.AddRange(_ctl.Channels.Where(c => !ordered.Contains(c)));
-            FanCard? lastCard = null;
             foreach (var ch in ordered)
             {
                 var card = new FanCard(ch, _ctl, () => BeginInvoke(Rebuild));
                 _cards.Add(card);
                 Controls.Add(card);
-                lastCard = card;
             }
-            if (lastCard != null) SetFlowBreak(lastCard, true);
         }
 
-        // ----- Laptop (Tongfang) -----
-        _laptopState = null;
-        if (_ctl.Laptop is TongfangLaptop lap)
-        {
-            AddSection("Laptop-Lüfter", Color.FromArgb(148, 163, 184));
-            var c = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
-            _laptopState = c.Note(LaptopText(lap), muted: false);
-            c.Note("Die Laptop-Lüfter lassen sich nur über den Leistungsmodus der Firmware steuern (wie im Control Center), nicht mit einer eigenen Kurve. " +
-                   "Toast Temperatur stellt ihn passend zum Lüfterprofil ein: Energiesparend → Leise, Ausgewogen → Ausgewogen, Leistung → Leistung, " +
-                   "Maximale Kühlung → Lüfter-Boost. In den Smart-Profilen geht es eine Stufe hoch, wenn CPU oder GPU deutlich über dem Ziel liegen. " +
-                   "Beim Beenden wird der ursprüngliche Modus wiederhergestellt.");
-            c.Check("Leistungsmodus des Laptops mit dem Lüfterprofil steuern", _ctl.Settings.LaptopControl,
-                v => { _ctl.Settings.LaptopControl = v; _ctl.Save(); });
-            AddFull(c);
-        }
-
-        // ----- Laptop (Uniwill-EC) -----
-        if (_ctl.Uniwill is UniwillEc uw)
-        {
-            AddSection("Laptop-Lüfter", Color.FromArgb(148, 163, 184));
-            var c = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
-            c.Note("Die beiden Laptop-Lüfter werden direkt über den Embedded Controller gesteuert – über dieselbe Schnittstelle wie das Control Center " +
-                   "(und wie der TUXEDO-Treiber unter Linux). Sie stehen oben als eigene Karten und regeln wie alle anderen Lüfter. " +
-                   "Unter 12 % stehen sie still, zwischen 12 und 25 % laufen sie mit 25 % (darunter laufen sie nicht sicher an). " +
-                   "Im Profil „Standard (BIOS)“ und beim Beenden übernimmt wieder der Laptop bzw. das Control Center." +
-                   (uw.Board.Length > 0 ? $"  ·  Mainboard: {uw.Board}" : ""));
-            c.Check("Laptop-Lüfter von Toast Temperatur steuern (nach dem Ausschalten: Neustart)", _ctl.Settings.LaptopControl,
-                v => { _ctl.Settings.LaptopControl = v; _ctl.Save(); });
-            c.Buttons(("Protokoll öffnen", () =>
-            {
-                var p = Path.Combine(AppPaths.Config, "laptop.log");
-                try { if (File.Exists(p)) System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(p) { UseShellExecute = true }); } catch { }
-            }));
-            AddFull(c);
-        }
-
-        // ----- XMG Oasis -----
-        _oasisState = null;
-        if (OasisLink.Instance is OasisLink link)
-        {
-            AddSection("XMG Oasis (Bluetooth)", Color.FromArgb(56, 189, 248));
-            AddFull(BuildOasisPanel(link));
-        }
+        // ----- Ziele -----
+        BeginTab("Ziele");
+        _targets = new TargetsPanel(_ctl);
+        AddFull(_targets);
+        UpdateProfileInfo();
 
         // ----- Lautlos im Leerlauf -----
         if (_ctl.Calibratable.Any())
         {
-            AddSection("Lautlos im Leerlauf", Color.FromArgb(129, 140, 248));
+            BeginTab("Lautlos");
             AddFull(BuildZeroPanel());
         }
 
 
-        // ----- Erweitert (zugeklappt): leere Anschlüsse, Gruppen, Kalibrierung, Sicherheit -----
-        const string advText = "Erweiterte Einstellungen (leere Anschlüsse, Gruppen, Kalibrierung, Sicherheit)";
-        var fold = Fold.Header(advText, _ctl.Settings.ShowAdvanced, K);
-        AddFull(fold);
-        int advStart = Controls.Count;
+        BeginTab("Anschlüsse & Gruppen");
         // ----- Leere / ausgeblendete Anschlüsse -----
         List<FanController.HiddenPort> hidden;
         lock (_ctl.HiddenPorts) hidden = _ctl.HiddenPorts.ToList();
         if (hidden.Count > 0)
         {
             AddSection("Leere Anschlüsse", Color.FromArgb(148, 163, 184));
-            var hc = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+            var hc = new SettingsCard(K);
             hc.Note($"Ausgeblendet, weil beim Start keine Drehzahl kam: {string.Join(", ", hidden.Select(h => h.Name))}. " +
                     "Fehlt ein Lüfter (z. B. die Radiator-Lüfter am CPU-Anschluss)? „Prüfen“ dreht alle leeren Anschlüsse kurz hoch " +
                     "und zeigt die, an denen sich etwas dreht. Lüfter ohne Drehzahlsignal kannst du auch direkt einblenden.");
@@ -286,41 +218,76 @@ sealed class FanView : FlowLayoutPanel
         if (_ctl.Groupable.Count() >= 2)
         {
             AddSection("Lüftergruppen", Color.FromArgb(167, 139, 250));
-            AddFull(new GroupsPanel(_ctl, () => BeginInvoke(Rebuild)) { Margin = new Padding(S(6), S(2), S(6), S(4)) });
+            AddFull(new GroupsPanel(_ctl, () => BeginInvoke(Rebuild)));
         }
 
         // ----- Kalibrierung -----
         _calib = null;
         if (_ctl.Calibratable.Any())
         {
-            AddSection("Kalibrierung", Color.FromArgb(45, 212, 191));
-            _calib = new CalibrationPanel(_ctl, () => BeginInvoke(Rebuild)) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+            BeginTab("Kalibrierung");
+            _calib = new CalibrationPanel(_ctl, () => BeginInvoke(Rebuild));
             AddFull(_calib);
 
         }
-        // ----- Sicherheit (optional) -----
-        AddSection("Sicherheit (optional)", Theme.Hot);
+        // ----- Sicherheit -----
+        BeginTab("Sicherheit");
         AddFull(BuildSafetyPanel());
 
-        Fold.Bind(fold, advText, Controls.Cast<Control>().Skip(advStart).ToList(), _ctl.Settings.ShowAdvanced,
-            v => { _ctl.Settings.ShowAdvanced = v; _ctl.Save(); });
+        // ----- Laptop (Tongfang) -----
+        _laptopState = null;
+        if (_ctl.Laptop is TongfangLaptop lap)
+        {
+            BeginTab("Geräte");
+            AddSection("Laptop-Lüfter", Color.FromArgb(148, 163, 184));
+            var c = new SettingsCard(K);
+            _laptopState = c.Note(LaptopText(lap), muted: false);
+            c.Note("Die Laptop-Lüfter lassen sich nur über den Leistungsmodus der Firmware steuern (wie im Control Center), nicht mit einer eigenen Kurve. " +
+                   "Toast Temperatur stellt ihn passend zum Lüfterprofil ein: Energiesparend → Leise, Ausgewogen → Ausgewogen, Leistung → Leistung, " +
+                   "Maximale Kühlung → Lüfter-Boost. In den Smart-Profilen geht es eine Stufe hoch, wenn CPU oder GPU deutlich über dem Ziel liegen. " +
+                   "Beim Beenden wird der ursprüngliche Modus wiederhergestellt.");
+            c.Check("Leistungsmodus des Laptops mit dem Lüfterprofil steuern", _ctl.Settings.LaptopControl,
+                v => { _ctl.Settings.LaptopControl = v; _ctl.Save(); });
+            AddFull(c);
+        }
+
+        // ----- Laptop (Uniwill-EC) -----
+        if (_ctl.Uniwill is UniwillEc uw)
+        {
+            BeginTab("Geräte");
+            AddSection("Laptop-Lüfter", Color.FromArgb(148, 163, 184));
+            var c = new SettingsCard(K);
+            c.Note("Die beiden Laptop-Lüfter werden direkt über den Embedded Controller gesteuert – über dieselbe Schnittstelle wie das Control Center " +
+                   "(und wie der TUXEDO-Treiber unter Linux). Sie stehen im Unterreiter „Lüfter“ als eigene Karten und regeln wie alle anderen Lüfter. " +
+                   "Unter 12 % stehen sie still, zwischen 12 und 25 % laufen sie mit 25 % (darunter laufen sie nicht sicher an). " +
+                   "Im Profil „Standard (BIOS)“ und beim Beenden übernimmt wieder der Laptop bzw. das Control Center." +
+                   (uw.Board.Length > 0 ? $"  ·  Mainboard: {uw.Board}" : ""));
+            c.Check("Laptop-Lüfter von Toast Temperatur steuern (nach dem Ausschalten: Neustart)", _ctl.Settings.LaptopControl,
+                v => { _ctl.Settings.LaptopControl = v; _ctl.Save(); });
+            c.Buttons(("Protokoll öffnen", () =>
+            {
+                var p = Path.Combine(AppPaths.Config, "laptop.log");
+                try { if (File.Exists(p)) System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(p) { UseShellExecute = true }); } catch { }
+            }));
+            AddFull(c);
+        }
+
+        // ----- XMG Oasis -----
+        _oasisState = null;
+        if (OasisLink.Instance is OasisLink link)
+        {
+            BeginTab("Geräte");
+            AddSection("XMG Oasis (Bluetooth)", Color.FromArgb(56, 189, 248));
+            AddFull(BuildOasisPanel(link));
+        }
 
         ApplyCustomMode();
-        ResizeFullWidth();
-        ResumeLayout();
-    }
-
-    void AddFull(Control c)
-    {
-        _fullWidth.Add(c);
-        Controls.Add(c);
-        SetFlowBreak(c, true);
     }
 
     Control BuildOasisPanel(OasisLink link)
     {
         var st = _ctl.Settings;
-        var c = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        var c = new SettingsCard(K);
         _oasisState = c.Note(OasisText(link), muted: false);
         c.Note("Lüfter und Pumpe der Oasis werden wie alle anderen geregelt (Profile, Smart-Automatik, Gruppen) – nach CPU und GPU des Laptops. " +
                "Bitte im XMG Control Center die Wasserkühlung nicht gleichzeitig steuern, sonst überschreiben sich beide.");
@@ -361,7 +328,7 @@ sealed class FanView : FlowLayoutPanel
     Control BuildZeroPanel()
     {
         var st = _ctl.Settings;
-        var c = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        var c = new SettingsCard(K);
         c.Note("Im Leerlauf bleiben die Lüfter ganz stehen – wie bei Grafikkarten. Sobald es wärmer wird, laufen sie mit einem kurzen " +
                "Anschub wieder an. Gilt in den Profilen „Energiesparend“ und „Ausgewogen“, nie für Pumpen. Jeder Lüfter achtet auf die " +
                "Bauteile, die bei ihm angehakt sind.");
@@ -386,88 +353,54 @@ sealed class FanView : FlowLayoutPanel
         }
         if (missing.Count > 0)
             c.Note($"Nicht möglich für: {string.Join(", ", missing.Select(m => m.DisplayName))} – noch nicht kalibriert oder " +
-                   "der Lüfter bleibt auch bei 0 % nicht stehen. Erst oben kalibrieren.");
+                   "der Lüfter bleibt auch bei 0 % nicht stehen. Bitte zuerst im Unterreiter „Kalibrierung“ kalibrieren.");
         return c;
     }
 
     Control BuildSafetyPanel()
     {
         var s = _ctl.Settings;
-        var panel = new Panel
+        var c = new SettingsCard(K);
+        c.Note("Im Zweifel immer die sichere Seite: lieber kurz lauter als zu warm.", muted: false);
+        List<NumericUpDown> nums = new();
+        c.Check("Notkühlung: alle Lüfter auf 100 %, sobald ein Bauteil seinen Grenzwert erreicht", s.EmergencyEnabled, v =>
         {
-            Height = S(156),
-            BackColor = Theme.Card,
-            Margin = new Padding(S(6), S(4), S(6), S(4)),
-        };
-
-        var emergency = new CheckBox
-        {
-            Text = "Notkühlung: alle Lüfter auf 100 %, sobald ein Bauteil seinen Grenzwert erreicht",
-            Checked = s.EmergencyEnabled,
-            ForeColor = Theme.Text,
-            AutoSize = true,
-            Location = new Point(S(14), S(12)),
-        };
-
-        var controls = new List<Control> { emergency };
-        var nums = new List<NumericUpDown>();
-        int x = S(36);
-        foreach (var c in Components.All.Where(x => x != Component.Hotspot || _ctl.HasComponent(Component.Hotspot)))
-        {
-            var lbl = new Label { Text = $"{Components.Name(c)} ab", ForeColor = Theme.Muted, AutoSize = true, Location = new Point(x, S(43)) };
-            x += TextRenderer.MeasureText(lbl.Text, lbl.Font).Width + S(6);
-            var num = Ui.Number(s.Critical(c), 40, 110, new Point(x, S(40)), K);
-            var comp = c;
-            num.ValueChanged += (_, _) =>
+            s.EmergencyEnabled = v;
+            foreach (var n in nums) n.Enabled = v;
+            _ctl.Save();
+        });
+        nums = c.Numbers(Components.All.Where(x => x != Component.Hotspot || _ctl.HasComponent(Component.Hotspot)).Select(comp =>
+            ($"{Components.Name(comp)} ab", s.Critical(comp), 40, 110, "°C", (Action<float>)(v =>
             {
-                float v = (float)num.Value;
                 if (comp == Component.Cpu) s.CpuCritical = v;
                 else if (comp == Component.Gpu) s.GpuCritical = v;
                 else if (comp == Component.Hotspot) s.HotspotCritical = v;
                 else s.BoardCritical = v;
                 _ctl.Save();
-            };
-            x += num.Width + S(4);
-            var unit = new Label { Text = "°C", ForeColor = Theme.Muted, AutoSize = true, Location = new Point(x, S(43)) };
-            x += S(40);
-            controls.AddRange(new Control[] { lbl, num, unit });
-            nums.Add(num);
-        }
-
-        void SyncEnabled() { foreach (var n in nums) n.Enabled = emergency.Checked; }
-        SyncEnabled();
-        emergency.CheckedChanged += (_, _) => { s.EmergencyEnabled = emergency.Checked; SyncEnabled(); _ctl.Save(); };
-
-        var stall = new CheckBox
-        {
-            Text = "Stillstand-Erkennung: Lüfter zurück ans BIOS geben, wenn er trotz Befehl nicht dreht",
-            Checked = s.StallDetection,
-            ForeColor = Theme.Text,
-            AutoSize = true,
-            Location = new Point(S(14), S(80)),
-        };
-        stall.CheckedChanged += (_, _) => { s.StallDetection = stall.Checked; _ctl.Save(); };
-
-        // Mainboard-Grenze (standardmäßig an)
-        var guard = new CheckBox
-        {
-            Text = "Mainboard-Grenze: Mainboard-Lüfter hochregeln, wenn das Mainboard wärmer wird als",
-            Checked = s.BoardGuardEnabled,
-            ForeColor = Theme.Text,
-            AutoSize = true,
-            Location = new Point(S(14), S(116)),
-        };
-        int gx = S(14) + TextRenderer.MeasureText(guard.Text, guard.Font).Width + S(30);
-        var guardNum = Ui.Number(s.BoardLimit, 40, 100, new Point(gx, S(113)), K);
-        var guardUnit = new Label { Text = "°C", ForeColor = Theme.Muted, AutoSize = true, Location = new Point(gx + guardNum.Width + S(4), S(116)) };
-        guardNum.Enabled = guard.Checked;
-        guard.CheckedChanged += (_, _) => { s.BoardGuardEnabled = guard.Checked; guardNum.Enabled = guard.Checked; _ctl.Save(); };
-        guardNum.ValueChanged += (_, _) => { s.BoardLimit = (float)guardNum.Value; _ctl.Save(); };
-        controls.AddRange(new Control[] { guard, guardNum, guardUnit });
-        controls.Add(stall);
-
-        panel.Controls.AddRange(controls.ToArray());
-        return panel;
+            }))).ToArray());
+        foreach (var n in nums) n.Enabled = s.EmergencyEnabled;
+        c.Note("In den letzten 8 °C davor drehen die Lüfter schon stufenlos hoch. Die Notkühlung endet erst, wenn es 10 Sekunden lang 5 °C kühler ist.");
+        c.Space(6);
+        NumericUpDown? guard = null;
+        c.Check("Mainboard-Grenze: Mainboard-Lüfter hochregeln, wenn das Mainboard zu warm wird", s.BoardGuardEnabled,
+            v => { s.BoardGuardEnabled = v; if (guard != null) guard.Enabled = v; _ctl.Save(); });
+        guard = c.Numbers(("Mainboard über", s.BoardLimit, 40, 100, "°C", (Action<float>)(v => { s.BoardLimit = v; _ctl.Save(); })))[0];
+        guard.Enabled = s.BoardGuardEnabled;
+        c.Space(6);
+        c.Check("Stillstand-Erkennung: Lüfter zurück ans BIOS geben, wenn er trotz Befehl nicht dreht", s.StallDetection,
+            v => { s.StallDetection = v; _ctl.Save(); });
+        c.Space(6);
+        c.Check("Absturz-Wächter: kleiner zweiter Prozess, der nach einem Absturz oder Hänger sofort eingreift (Änderung gilt ab Neustart)", s.Watchdog,
+            v => { s.Watchdog = v; _ctl.Save(); });
+        c.Note("Er startet Toast Temperatur neu; dabei gehen alle Mainboard-Lüfter zuerst auf sichere Leistung (mindestens 60 %, Pumpen 100 %). " +
+               "Stürzt es mehrmals hintereinander ab, stellt er die Lüfter selbst fest auf sichere Leistung.");
+        c.Space(6);
+        c.Note("Immer aktiv:", muted: false);
+        c.Note("•  Sensor-Überwachung: Liefert ein Temperatursensor 6 Sekunden lang nichts oder steht sein Wert trotz wechselnder Last still, laufen die Lüfter vorsorglich schneller.\n" +
+               "•  Pumpen-Wächter: Wird eine Pumpe viel langsamer als sonst, gehen alle Lüfter auf 100 % und es wird gewarnt.\n" +
+               "•  Hängt die Regelung länger als 12 Sekunden, stellt ein eigener Wächter alle Lüfter auf mindestens 70 % (Pumpen 100 %).\n" +
+               "•  Ein Lüfter, der nicht reagiert, wird nach 1, 5, 15 und dann alle 30 Minuten erneut versucht.");
+        return c;
     }
 
     void AddSection(string text, Color accent)
@@ -480,12 +413,6 @@ sealed class FanView : FlowLayoutPanel
         AddFull(h);
     }
 
-    void ResizeFullWidth()
-    {
-        int w = DarkMode.FullWidth(this, S(16));
-        foreach (var c in _fullWidth) c.Width = w;
-    }
-
     public void SelectProfile(FanProfile p)
     {
         if (p == _ctl.Profile && _ctl.Override == null) return;
@@ -495,8 +422,8 @@ sealed class FanView : FlowLayoutPanel
             var r = MessageBox.Show(FindForm(),
                 "Mit der Lüftersteuerung übernimmt dieses Programm die Drehzahl deiner Lüfter.\n\n" +
                 "•  Beim Beenden übernimmt automatisch wieder das BIOS\n" +
-                "•  Notkühlung und Stillstand-Erkennung sind aus – du kannst sie\n" +
-                "   im Abschnitt „Sicherheit“ einschalten und die Grenzwerte festlegen\n\n" +
+                "•  Notkühlung, Sensor-Überwachung, Pumpen-Wächter und Absturz-Wächter sind an –\n" +
+                "   Grenzwerte stehen unter Lüfter → Sicherheit\n\n" +
                 "Bitte behalte die Temperaturen in den ersten Minuten im Blick.\n" +
                 "Die Nutzung erfolgt auf eigene Verantwortung.\n\nFortfahren?",
                 "Lüftersteuerung aktivieren", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
@@ -565,28 +492,9 @@ sealed class FanView : FlowLayoutPanel
 }
 
 // ===========================================================================
-// Kleine Helfer für Eingabefelder im dunklen Design
-// ===========================================================================
-static class Ui
-{
-    public static NumericUpDown Number(float value, int min, int max, Point location, float k) => new()
-    {
-        Minimum = min,
-        Maximum = max,
-        Value = (decimal)Math.Clamp(value, min, max),
-        Width = (int)(56 * k),
-        Location = location,
-        BackColor = Theme.CardHero,
-        ForeColor = Theme.Text,
-        BorderStyle = BorderStyle.FixedSingle,
-        TextAlign = HorizontalAlignment.Right,
-    };
-}
-
-// ===========================================================================
 // Zielwerte je Profil: CPU / GPU / Mainboard + Mindestleistung Pumpen
 // ===========================================================================
-sealed class TargetsPanel : Panel
+sealed class TargetsPanel : CardPanel
 {
     readonly FanController _ctl;
     readonly Label _title;
@@ -647,7 +555,7 @@ sealed class TargetsPanel : Panel
         var help = Ui.Number(_ctl.Settings.HelperStart, 30, 95, new Point(hnx, y2), k);
         help.ValueChanged += (_, _) => { _ctl.Settings.HelperStart = (float)help.Value; _ctl.Save(); };
         var helpUnit = new Label { Text = "% des Hauptkühlers", ForeColor = Theme.Muted, AutoSize = true, Location = new Point(hnx + help.Width + S(4), y2 + S(3)) };
-        new ToolTip { AutoPopDelay = 20000 }.SetToolTip(helpLbl,
+        Ui.Tip(helpLbl,
             "Gehäuse-Lüfter (Helfer) drehen für CPU bzw. Grafikkarte erst mit, wenn Radiator bzw. Grafikkarten-Lüfter so stark laufen,\n" +
             "und steigen dann langsam ein. Die Pumpe hält ihre Drehzahl und hilft erst ab 90 %. Pro Lüfter einstellbar unter „Vorrang“.");
         Controls.AddRange(new Control[] { helpLbl, help, helpUnit });
@@ -673,8 +581,13 @@ sealed class TargetsPanel : Panel
     public void ShowFor(ProfileInfo p)
     {
         _profile = p;
-        Visible = p.Adaptive;
-        if (!p.Adaptive) return;
+        foreach (Control c in Controls) if (c != _title) c.Visible = p.Adaptive;
+        Height = (int)((p.Adaptive ? 118 : 42) * Dpi.K(this));
+        if (!p.Adaptive)
+        {
+            _title.Text = $"„{p.Title}“ hat keine Zieltemperaturen – sie gelten für Energiesparend, Ausgewogen und Leistung.";
+            return;
+        }
         _loading = true;
         _title.Text = $"Zieltemperaturen für „{p.Title}“ – die Lüfter regeln so, dass diese Werte gehalten werden:";
         var t = _ctl.Settings.TargetsFor(p.Profile);
@@ -690,13 +603,13 @@ sealed class TargetsPanel : Panel
 // ===========================================================================
 // Profil-Kachel
 // ===========================================================================
-sealed class ProfileButton : Control
+sealed class ProfileButton : Control, IFillTile
 {
     Font TitleFont => Dpi.F("Segoe UI Semibold", 10.5f, this);
     Font DescFont => Dpi.F("Segoe UI", 8.5f, this);
-    Font TagFont => Dpi.F("Segoe UI Semibold", 7f, this);
 
     public ProfileInfo Info { get; }
+    public int MinTileWidth => (int)(158 * Dpi.K(this));
     bool _selected, _hover;
     public bool Selected { get => _selected; set { _selected = value; Invalidate(); } }
 
@@ -707,14 +620,14 @@ sealed class ProfileButton : Control
                  ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
         Cursor = Cursors.Hand;
         BackColor = Theme.Background;
+        Height = (int)(76 * Dpi.K(this));
     }
 
     protected override void OnCreateControl()
     {
         base.OnCreateControl();
         float k = Dpi.K(this);
-        Size = new Size((int)(196 * k), (int)(78 * k));
-        Margin = new Padding((int)(6 * k));
+        Height = (int)(76 * k);
     }
 
     protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
@@ -755,13 +668,7 @@ sealed class ProfileButton : Control
         TextRenderer.DrawText(g, Info.Title, TitleFont,
             new Rectangle((int)(32 * k), (int)(10 * k), Width - (int)(40 * k), (int)(26 * k)),
             _selected ? Theme.Text : Theme.Text, TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-        if (Info.Adaptive)
-        {
-            TextRenderer.DrawText(g, "SMART", TagFont,
-                new Rectangle(Width - (int)(56 * k), (int)(12 * k), (int)(46 * k), (int)(20 * k)), col,
-                TextFormatFlags.NoPrefix | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
-        }
-        TextRenderer.DrawText(g, Info.Description, DescFont,
+        TextRenderer.DrawText(g, (Info.Adaptive ? "Smart · " : "") + Info.Description, DescFont,
             new Rectangle((int)(14 * k), (int)(38 * k), Width - (int)(24 * k), (int)(34 * k)), Theme.Muted,
             TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
     }
@@ -771,7 +678,7 @@ sealed class ProfileButton : Control
 // ===========================================================================
 // Karte pro Lüfter / Pumpe
 // ===========================================================================
-sealed class FanCard : Control
+sealed class FanCard : Control, IFillTile
 {
     Font NameFont => Dpi.F("Segoe UI Semibold", 11f, this);
     Font SmallFont => Dpi.F("Segoe UI", 8.5f, this);
@@ -797,7 +704,9 @@ sealed class FanCard : Control
     float K => Dpi.K(this);
     int S(float px) => (int)(px * K);
 
-    const int BaseHeight = 236;
+    const int BaseHeight = 250;
+    public int MinTileWidth => S(390);
+    protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); if (_curve != null) PlaceParts(); }
 
     public FanCard(FanChannel ch, FanController ctl, Action rebuild)
     {
@@ -819,12 +728,12 @@ sealed class FanCard : Control
             ForeColor = Theme.Text,
             PlaceholderText = ch.DefaultName,
         };
-        new ToolTip().SetToolTip(_name, "Anklicken zum Umbenennen, z. B. „Front oben“ oder „Radiator“");
+        Ui.Tip(_name, "Anklicken zum Umbenennen, z. B. „Front oben“ oder „Radiator“");
         _name.Leave += (_, _) => SaveName();
         _name.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { SaveName(); e.SuppressKeyPress = true; Parent?.Focus(); } };
 
         // Lüfter oder Pumpe
-        _kind = new ComboBox
+        _kind = new DarkCombo
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
             FlatStyle = FlatStyle.Flat,
@@ -840,7 +749,7 @@ sealed class FanCard : Control
             Invalidate();
         };
 
-        _identify = new Button
+        _identify = new FlatBtn
         {
             Text = "Erkennen",
             FlatStyle = FlatStyle.Flat,
@@ -849,7 +758,7 @@ sealed class FanCard : Control
             Cursor = Cursors.Hand,
         };
         _identify.FlatAppearance.BorderColor = Theme.Border;
-        new ToolTip().SetToolTip(_identify, "Lässt nur diesen Lüfter kurz auf 100 % laufen, damit du ihn findest – und prüft dabei, ob er sich steuern lässt");
+        Ui.Tip(_identify, "Lässt nur diesen Lüfter kurz auf 100 % laufen, damit du ihn findest – und prüft dabei, ob er sich steuern lässt");
         _identify.Click += (_, _) =>
         {
             // Schutz geht vor: Pumpe oder CPU-Kühler nur nach Bestätigung anhalten, bei Wärme gar nicht
@@ -877,7 +786,7 @@ sealed class FanCard : Control
             BackColor = Theme.Card,
             AutoSize = true,
         };
-        new ToolTip().SetToolTip(_reset, "Vergisst, was die Smart-Automatik für diesen Lüfter gelernt hat, und lernt neu");
+        Ui.Tip(_reset, "Vergisst, was die Smart-Automatik für diesen Lüfter gelernt hat, und lernt neu");
         _reset.Click += (_, _) => ctl.ResetLearning(ch);
 
         _sourceLabel = new Label
@@ -890,7 +799,7 @@ sealed class FanCard : Control
 
         foreach (var c in Components.Selectable)
         {
-            var cb = new CheckBox
+            var cb = new Toggle
             {
                 Checked = ch.Cfg.Uses(c),
                 Enabled = ctl.HasComponent(c),
@@ -915,7 +824,7 @@ sealed class FanCard : Control
         // Vorrang (nicht für Grafikkarten-Lüfter – die sind immer Hauptkühler der Grafikkarte)
         if (!ch.IsGpu && !_follower)
         {
-            _role = new ComboBox
+            _role = new DarkCombo
             {
                 DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
                 BackColor = Theme.CardHero, ForeColor = Theme.Text,
@@ -923,7 +832,7 @@ sealed class FanCard : Control
             _role.Items.AddRange(new object[] { "Vorrang: automatisch", "Vorrang: Hauptkühler", "Vorrang: Helfer" });
             _role.SelectedIndex = (int)ch.Cfg.Role;
             _role.SelectedIndexChanged += (_, _) => { ch.Cfg.Role = (CoolRole)_role.SelectedIndex; ctl.Save(); };
-            new ToolTip { AutoPopDelay = 20000 }.SetToolTip(_role,
+            Ui.Tip(_role,
                 "Hauptkühler regeln frei (z. B. Radiator für die CPU, Grafikkarten-Lüfter für die GPU).\n" +
                 "Helfer drehen erst mit, wenn der Hauptkühler die eingestellte Leistung erreicht („Helfer ab“), und steigen dann langsam ein.\n" +
                 "Automatisch: Radiator/CPU-Lüfter und Grafikkarten-Lüfter sind Hauptkühler, Gehäuse-Lüfter helfen, die Pumpe hält ihre Drehzahl\n" +
@@ -935,7 +844,7 @@ sealed class FanCard : Control
         _follow = new Label { ForeColor = Theme.Muted, BackColor = Theme.Card, AutoSize = false, UseMnemonic = false, Visible = false };
         if (!ch.IsGpu && ctl.Groupable.Count() >= 2)
         {
-            _group = new ComboBox
+            _group = new DarkCombo
             {
                 DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
                 BackColor = Theme.CardHero, ForeColor = Theme.Text,
@@ -962,7 +871,7 @@ sealed class FanCard : Control
                 ctl.SetGroup(ch, target);
                 _rebuild();
             };
-            new ToolTip().SetToolTip(_group, "Lüfter einer Gruppe drehen gemeinsam: der erste regelt, die anderen übernehmen seine Leistung");
+            Ui.Tip(_group, "Lüfter einer Gruppe drehen gemeinsam: der erste regelt, die anderen übernehmen seine Leistung");
             Controls.Add(_group);
 
             if (_follower && ctl.GroupOf(ch) is FanGroup fg && ctl.LeaderOf(fg) is FanChannel lead)
@@ -979,13 +888,13 @@ sealed class FanCard : Control
         Controls.Add(_identify);
         if (ch.ManualPort != null)
         {
-            _hide = new Button { Text = "Entfernen", FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, ForeColor = Theme.Muted, Cursor = Cursors.Hand };
+            _hide = new FlatBtn { Text = "Entfernen", FlatStyle = FlatStyle.Flat, BackColor = Theme.CardHero, ForeColor = Theme.Muted, Cursor = Cursors.Hand };
             _hide.FlatAppearance.BorderColor = Theme.Border;
-            new ToolTip().SetToolTip(_hide, "Diesen von Hand eingeblendeten Anschluss wieder ausblenden – die Steuerung geht ans Mainboard (BIOS) zurück");
+            Ui.Tip(_hide, "Diesen von Hand eingeblendeten Anschluss wieder ausblenden – die Steuerung geht ans Mainboard (BIOS) zurück");
             _hide.Click += (_, _) =>
             {
                 if (MessageBox.Show(FindForm(), $"„{ch.DisplayName}“ wieder ausblenden?\n\nDer Anschluss wird dann wieder vom Mainboard (BIOS) geregelt. " +
-                        "Unter „Leere Anschlüsse“ kannst du ihn jederzeit wieder einblenden.", "Lüfter entfernen",
+                        "Unter „Anschlüsse & Gruppen“ kannst du ihn jederzeit wieder einblenden.", "Lüfter entfernen",
                         MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                 ctl.HidePort(ch);
                 _rebuild();
@@ -1063,7 +972,6 @@ sealed class FanCard : Control
     protected override void OnCreateControl()
     {
         base.OnCreateControl();
-        Margin = new Padding(S(6));
         ApplyLayout();
     }
 
@@ -1075,7 +983,13 @@ sealed class FanCard : Control
 
     void ApplyLayout()
     {
-        Size = new Size(S(420), _showCurve ? S(BaseHeight + 186) : S(BaseHeight));
+        int h = _showCurve ? S(BaseHeight + 186) : S(BaseHeight);
+        if (Height != h) Height = h;
+        PlaceParts();
+    }
+
+    void PlaceParts()
+    {
         _name.SetBounds(S(48), S(14), Width - S(210), S(24));
         _kind.SetBounds(S(16), S(62), S(96), S(26));
         _identify.SetBounds(S(120), S(61), S(100), S(28));
@@ -1087,15 +1001,15 @@ sealed class FanCard : Control
             _reset.Location = new Point(S(322), S(67));
         }
         if (_hide == null) _reset.Location = new Point(S(232), S(67));
-        _sourceLabel.Location = new Point(S(16), _ch.IsGpu ? S(160) : S(150));
-        _group?.SetBounds(Width - S(196), S(144), S(180), S(26));
-        _role?.SetBounds(S(94), S(144), S(124), S(26));
-        _follow.SetBounds(S(16), S(170), Width - S(32), S(26));
+        _sourceLabel.Location = new Point(S(16), _ch.IsGpu ? S(168) : S(152));
+        _group?.SetBounds(Width - S(16) - (Width - S(118)) / 2, S(147), (Width - S(118)) / 2, S(26));
+        _role?.SetBounds(S(94), S(147), (Width - S(118)) / 2 - (_group == null ? S(-60) : 0), S(26));
+        _follow.SetBounds(S(16), S(180), Width - S(32), S(26));
         if (_follower) _sourceLabel.Text = "Gruppe:";
         int x = S(16), w = (Width - S(32)) / 3;
         foreach (var c in Components.Selectable)
         {
-            _sources[c].SetBounds(x, S(168), w, S(24));
+            _sources[c].SetBounds(x, S(180), w, S(24));
             x += w;
         }
         _curve.Visible = _showCurve && !_follower;
@@ -1150,7 +1064,7 @@ sealed class FanCard : Control
         _curve.CurrentOutput = _ch.Output >= 0 ? _ch.Output : null;
         if (_showCurve) _curve.Invalidate();
         Invalidate(new Rectangle(0, 0, Width, S(146)));
-        Invalidate(new Rectangle(0, S(196), Width, S(40)));
+        Invalidate(new Rectangle(0, S(206), Width, S(42)));
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -1169,10 +1083,6 @@ sealed class FanCard : Control
         using (var border = new Pen(Theme.Border))
         {
             g.FillPath(bg, path);
-            var oldClip = g.Clip;
-            g.SetClip(path);
-            using (var acc = new SolidBrush(accent)) g.FillRectangle(acc, 0, 0, Width, S(3));
-            g.Clip = oldClip;
             g.DrawPath(border, path);
         }
 
@@ -1222,7 +1132,7 @@ sealed class FanCard : Control
         var statusCol = _ch.Faulted || _ch.Status.StartsWith("⚠") ? Theme.Hot
                       : _ch.NotControllable ? Theme.Warm
                       : _ch.Identifying ? Theme.Ok : Theme.Muted;
-        TextRenderer.DrawText(g, _ch.Status, SmallFont, new Rectangle(S(16), S(198), Width - S(32), S(34)), statusCol,
+        TextRenderer.DrawText(g, _ch.Status, SmallFont, new Rectangle(S(16), S(210), Width - S(32), S(34)), statusCol,
             TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
     }
 
@@ -1438,7 +1348,7 @@ static class Gfx
 // ===========================================================================
 // Lüftergruppen: automatisch erkennen oder von Hand zusammenstellen
 // ===========================================================================
-sealed class GroupsPanel : Panel
+sealed class GroupsPanel : CardPanel
 {
     readonly FanController _ctl;
     readonly Action _changed;
@@ -1522,7 +1432,7 @@ sealed class GroupsPanel : Panel
 
             Lbl("führt:", x, y + S(3), Theme.Muted);
             x += S(42);
-            var lead = new ComboBox
+            var lead = new DarkCombo
             {
                 DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
                 BackColor = Theme.CardHero, ForeColor = Theme.Text, Location = new Point(x, y - S(1)), Width = S(170),
@@ -1607,18 +1517,12 @@ sealed class GroupsPanel : Panel
         _changed();
     }
 
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        using var pen = new Pen(Theme.Border);
-        e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
-    }
 }
 
 // ===========================================================================
 // Kalibrierung: Starthilfe-Grenze und Höchstdrehzahl je Lüfter messen
 // ===========================================================================
-sealed class CalibrationPanel : Panel
+sealed class CalibrationPanel : CardPanel
 {
     readonly FanController _ctl;
     readonly Label _note, _state;
@@ -1705,10 +1609,4 @@ sealed class CalibrationPanel : Panel
         if (_state.Text != st) { _state.Text = st; Layout2(); }
     }
 
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        using var pen = new Pen(Theme.Border);
-        e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
-    }
 }

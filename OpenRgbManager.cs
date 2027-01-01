@@ -164,6 +164,23 @@ static class OpenRgbManager
         }
     }
 
+    /// Läuft gerade das von Toast Temperatur gestartete OpenRGB?
+    public static bool Mine => _proc is { HasExited: false };
+
+    static readonly List<DateTime> _restarts = new();
+
+    /// Selbst gestartetes OpenRGB ist abgestürzt -> neu starten (höchstens 5× pro Stunde)
+    public static bool RestartIfDied()
+    {
+        try { if (_proc is not { HasExited: true }) return false; } catch { return false; }
+        _restarts.RemoveAll(t => (DateTime.Now - t).TotalHours >= 1);
+        if (_restarts.Count >= 5) return false;
+        _restarts.Add(DateTime.Now);
+        RgbSettings.Log("OpenRGB wurde unerwartet beendet – starte neu");
+        Start();
+        return true;
+    }
+
     /// Nur das selbst gestartete OpenRGB beenden
     public static void Stop()
     {

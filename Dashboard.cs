@@ -5,7 +5,7 @@ using LibreHardwareMonitor.Hardware;
 namespace TempMonitor;
 
 // ===========================================================================
-// Verlauf aller Sensoren (5 Minuten). Bleibt erhalten, wenn Ansichten neu aufgebaut werden.
+// Verlauf aller Sensoren (bis 1 Stunde). Bleibt erhalten, wenn Ansichten neu aufgebaut werden.
 // ===========================================================================
 sealed class HistoryStore
 {
@@ -15,24 +15,73 @@ sealed class HistoryStore
     /// Angezeigter Zeitraum in Punkten (Sekunden), einstellbar in der Übersicht
     public static int MaxPoints => Math.Clamp(UiState.Instance.TileMinutes, 1, 60) * 60;
     readonly object _lock = new();
-    readonly Dictionary<string, List<float>> _data = new();
-    readonly Dictionary<string, long> _total = new();
 
-    /// Wird jede Sekunde im Hintergrund aufgerufen
+    /// Ringspeicher: wächst nur bis zur gefüllten Stunde und verschiebt nie etwas
+    sealed class Ring
+    {
+        float[] _d = new float[256];
+        int _head;
+        public int Count { get; private set; }
+        public long Total { get; private set; }
+        public void Add(float v)
+        {
+            if (Count == _d.Length && _d.Length < Capacity)
+            {
+                var n = new float[Math.Min(Capacity, _d.Length * 2)];
+                Tail(Count).CopyTo(n, 0);
+                _d = n;
+                _head = Count;
+            }
+            _d[_head % _d.Length] = v;
+            _head = (_head + 1) % _d.Length;
+            if (Count < _d.Length) Count++;
+            Total++;
+        }
+        public float[] Tail(int n)
+        {
+            n = Math.Min(n, Count);
+            var r = new float[n];
+            int start = ((_head - n) % _d.Length + _d.Length) % _d.Length, first = Math.Min(n, _d.Length - start);
+            Array.Copy(_d, start, r, 0, first);
+            Array.Copy(_d, 0, r, first, n - first);
+            return r;
+        }
+        public float Mean(int n)
+        {
+            n = Math.Min(n, Count);
+            float sum = 0;
+            for (int i = 1; i <= n; i++) sum += _d[((_head - i) % _d.Length + _d.Length) % _d.Length];
+            return sum / n;
+        }
+    }
+
+    readonly Dictionary<string, Ring> _byId = new();
+    readonly Dictionary<ISensor, Ring> _bySensor = new(ReferenceEqualityComparer.Instance);
+    ISensor[] _sensors = Array.Empty<ISensor>();
+    int _age;
+
+    Ring? For(ISensor s, bool create)
+    {
+        // Die Kennung als Text zu bilden ist teuer -> nur einmal je Sensor
+        if (_bySensor.TryGetValue(s, out var r)) return r;
+        string id = s.Identifier.ToString();
+        if (!_byId.TryGetValue(id, out r))
+        {
+            if (!create) return null;
+            _byId[id] = r = new Ring();
+        }
+        return _bySensor[s] = r;
+    }
+
+    /// Wird bei jeder Messung im Hintergrund aufgerufen
     public void Record(IComputer computer)
     {
+        // Sensorliste nur ab und zu neu einsammeln (neue Laufwerke, Sensoren, die erst später erscheinen)
+        if (_age++ % 15 == 0) _sensors = computer.Hardware.SelectMany(MainForm.AllSensors).ToArray();
         lock (_lock)
         {
-            foreach (var hw in computer.Hardware)
-                foreach (var s in MainForm.AllSensors(hw))
-                {
-                    if (s.Value is not float v || float.IsNaN(v)) continue;
-                    string id = s.Identifier.ToString();
-                    if (!_data.TryGetValue(id, out var list)) { list = new List<float>(Capacity + 301); _data[id] = list; }
-                    list.Add(v);
-                    if (list.Count > Capacity + 300) list.RemoveRange(0, list.Count - Capacity);
-                    _total[id] = (_total.TryGetValue(id, out var n) ? n : 0) + 1;
-                }
+            foreach (var s in _sensors)
+                if (s.Value is float v && !float.IsNaN(v)) For(s, create: true)!.Add(v);
         }
     }
 
@@ -41,25 +90,15 @@ sealed class HistoryStore
     {
         if (s == null) return (Array.Empty<float>(), 0);
         lock (_lock)
-        {
-            string id = s.Identifier.ToString();
-            return _data.TryGetValue(id, out var l)
-                ? (Tail(l), _total.TryGetValue(id, out var n) ? n : l.Count)
-                : (Array.Empty<float>(), 0);
-        }
+            return For(s, create: false) is Ring r ? (r.Tail(MaxPoints), r.Total) : (Array.Empty<float>(), 0);
     }
 
-    public float[] Get(ISensor? s)
-    {
-        if (s == null) return Array.Empty<float>();
-        lock (_lock)
-            return _data.TryGetValue(s.Identifier.ToString(), out var l) ? Tail(l) : Array.Empty<float>();
-    }
+    public float[] Get(ISensor? s) => GetWithTotal(s).Data;
 
-    static float[] Tail(List<float> l)
+    /// Mittel der letzten n Werte
+    public float? Mean(ISensor s, int n)
     {
-        int n = Math.Min(l.Count, MaxPoints);
-        return l.GetRange(l.Count - n, n).ToArray();
+        lock (_lock) return For(s, create: false) is { Count: > 0 } r ? r.Mean(n) : null;
     }
 
     public static string WindowText(int min) => min >= 60 ? "1 Std" : $"{min} Min";
@@ -136,7 +175,7 @@ static class Hw
             list.Add(new TileConfig { Kind = "hw", Id = hw.Identifier.ToString(), Size = big ? TileSize.Medium : TileSize.Small });
         }
         if (FanController.Current is { Channels.Count: > 0 })
-            list.Insert(Math.Min(3, list.Count), new TileConfig { Kind = "fans", Id = "fans", Size = TileSize.Medium });
+            list.Insert(Math.Min(3, list.Count), new TileConfig { Kind = "fans", Id = "fans", Size = TileSize.Large });
         return list;
     }
 }
@@ -144,10 +183,9 @@ static class Hw
 // ===========================================================================
 // Eine Kachel: Bauteil oder einzelner Sensor, in drei Größen
 // ===========================================================================
-sealed class SensorTile : Control
+sealed class SensorTile : Control, IGridTile
 {
-    Font TitleS => Dpi.F("Segoe UI Semibold", 10f, this);
-    Font TitleM => Dpi.F("Segoe UI Semibold", 12f, this);
+    Font TitleM => Dpi.F("Segoe UI Semibold", 10.5f, this);
     Font SubFont => Dpi.F("Segoe UI", 8.5f, this);
     Font ValueS => Dpi.F("Segoe UI Semibold", 20f, this);
     Font ValueM => Dpi.F("Segoe UI Semibold", 28f, this);
@@ -186,20 +224,14 @@ sealed class SensorTile : Control
     float K => Dpi.K(this);
     int S(float px) => (int)(px * K);
 
-    protected override void OnCreateControl() { base.OnCreateControl(); ApplySize(); }
-    protected override void OnParentChanged(EventArgs e) { base.OnParentChanged(e); ApplySize(); }
-
-    void ApplySize()
+    public (int Cols, int Rows) Span(int maxCols) => TileSize switch
     {
-        Size = TileSize switch
-        {
-            TileSize.Small => new Size(S(196), S(112)),
-            TileSize.Large => new Size(S(596), S(240)),
-            _ => new Size(S(292), S(240)),
-        };
-        Margin = new Padding(S(6));
-        Cursor = Clickable ? Cursors.Hand : Cursors.Default;
-    }
+        TileSize.Small => (1, 1),
+        TileSize.Large => (2, 2),
+        _ => (1, 2),
+    };
+
+    protected override void OnCreateControl() { base.OnCreateControl(); Cursor = Clickable ? Cursors.Hand : Cursors.Default; }
 
     protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
     protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
@@ -217,6 +249,7 @@ sealed class SensorTile : Control
     }
 
     bool IsTemp => Sensor.SensorType == SensorType.Temperature;
+    bool IsPercent => Sensor.SensorType is SensorType.Load or SensorType.Control or SensorType.Level;
 
     /// Mainboard hat keine eigene Last -> dort wird die CPU-Last gezeigt und so beschriftet
     string LoadLabel => Load != null && Load.Hardware.HardwareType == HardwareType.Cpu
@@ -234,57 +267,49 @@ sealed class SensorTile : Control
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         g.Clear(Theme.Background);
 
-        // Hintergrund
-        var rect = new Rectangle(0, 0, Width - 1, Height - 1);
-        using (var path = Gfx.RoundRect(rect, S(12)))
-        {
-            using var bg = new SolidBrush(_hover && Clickable ? Theme.CardHero : Theme.Card);
-            g.FillPath(bg, path);
-            var oldClip = g.Clip;
-            g.SetClip(path);
-            using (var acc = new SolidBrush(_accent)) g.FillRectangle(acc, 0, 0, Width, S(3));
-            g.Clip = oldClip;
-            using var border = new Pen(_hover && Clickable ? Color.FromArgb(120, _accent) : Theme.Border);
-            g.DrawPath(border, path);
-        }
+        TileArt.Card(g, this, _hover && Clickable, _accent, k);
 
         const TextFormatFlags L = TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
-        const TextFormatFlags R = TextFormatFlags.NoPrefix | TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
+        const TextFormatFlags R = TextFormatFlags.NoPrefix | TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
 
         float? cur = Display();
         var valCol = cur is float c && IsTemp ? Theme.ForTemp(c, Sensor) : Theme.Text;
-        var titleCol = _component ? _accent : Theme.Text;
-        float? load = Load?.Value;
+        bool small = TileSize == TileSize.Small;
+        int x = S(16), w = Width - S(32);
 
-        if (TileSize == TileSize.Small)
+        // Zeile 1: Farbpunkt, Name, rechts die Auslastung
+        string load = Load?.Value is float ld ? $"{LoadLabel} {ld:0} %" : "";
+        int lw = load.Length > 0 ? Ui.TextWidth(g, load, SubFont) + S(4) : 0;
+        TileArt.Dot(g, _accent, x, S(18), k);
+        TextRenderer.DrawText(g, small && _component ? _subtitle : _title, TitleM, new Rectangle(x + S(14), S(10), w - S(18) - lw, S(22)), Theme.Text, L);
+        if (lw > 0) TextRenderer.DrawText(g, load, SubFont, new Rectangle(x + w - lw, S(11), lw, S(20)), Theme.Muted, R);
+
+        string mm = Sensor.Min is not float mn || Sensor.Max is not float mx ? ""
+            : IsTemp ? $"min {mn:0}°  ·  max {mx:0}°"
+            : $"min {SensorFormat.Value(Sensor.SensorType, mn)}  ·  max {SensorFormat.Value(Sensor.SensorType, mx)}";
+        string val = cur is float v ? ValueText(v, small) : "–";
+
+        if (small)
         {
-            TextRenderer.DrawText(g, _title, TitleS, new Rectangle(S(14), S(10), Width - S(28), S(20)), titleCol, L);
-            TextRenderer.DrawText(g, _subtitle, SubFont, new Rectangle(S(14), S(30), Width - S(28), S(16)), Theme.Muted, L);
-            TextRenderer.DrawText(g, cur is float v ? ValueText(v, true) : "–", ValueS,
-                new Rectangle(S(10), S(52), Width - S(20), S(44)), valCol, L);
-            if (load is float ld)
-                TextRenderer.DrawText(g, $"{LoadLabel} {ld:0} %", BadgeFont, new Rectangle(S(90), S(68), Width - S(104), S(18)), Theme.Accent, R);
+            int vw = Math.Min(w, Ui.TextWidth(g, val, ValueS) + S(6));
+            TextRenderer.DrawText(g, val, ValueS, new Rectangle(x, S(33), vw, S(42)), valCol, L);
+            var right = new Rectangle(x + vw, S(38), w - vw, S(16));
+            TextRenderer.DrawText(g, _component ? _title : _subtitle, SubFont, right, Theme.Muted, R);
+            right.Y += S(16);
+            TextRenderer.DrawText(g, mm, TinyFont, right, Theme.Muted, R);
+            if (IsTemp && cur is float t1) TileArt.Scale(g, new Rectangle(x, S(84), w, S(6)), t1, TempScales.KeyFor(Sensor), k);
+            else if (cur is float p1 && IsPercent) TileArt.Bar(g, new Rectangle(x, S(84), w, S(6)), p1, _accent);
         }
         else
         {
-            TextRenderer.DrawText(g, _title, TitleM, new Rectangle(S(16), S(12), Width - S(32), S(24)), titleCol, L);
-            TextRenderer.DrawText(g, _subtitle, SubFont, new Rectangle(S(16), S(36), Width - S(32), S(16)), Theme.Muted, L);
-            TextRenderer.DrawText(g, cur is float v ? ValueText(v, false) : "–", ValueM,
-                new Rectangle(S(12), S(54), S(220), S(50)), valCol, L);
-
-            // rechte Spalte: Status, Last, Min/Max
-            if (cur is float vv && IsTemp) DrawBadge(g, Theme.Status(vv, Sensor), Theme.ForTemp(vv, Sensor), new Point(Width - S(16), S(58)), k);
-            if (load is float ld)
-                TextRenderer.DrawText(g, $"{LoadLabel} {ld:0} %", BadgeFont, new Rectangle(Width - S(150), S(84), S(134), S(18)), Theme.Accent, R);
-            if (Sensor.Min is float mn && Sensor.Max is float mx)
-            {
-                string mm = IsTemp ? $"min {mn:0}°  ·  max {mx:0}°"
-                    : $"min {SensorFormat.Value(Sensor.SensorType, mn)}  ·  max {SensorFormat.Value(Sensor.SensorType, mx)}";
-                TextRenderer.DrawText(g, mm, TinyFont, new Rectangle(S(16), S(104), Width - S(32), S(16)), Theme.Muted,
-                    TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            }
-
-            DrawGraph(g, new Rectangle(S(16), S(124), Width - S(32), Height - S(136)), IsTemp && cur is float t ? Theme.ForTemp(t, Sensor) : _accent, k);
+            TextRenderer.DrawText(g, _subtitle, SubFont, new Rectangle(x, S(31), w, S(16)), Theme.Muted, L);
+            TextRenderer.DrawText(g, val, ValueM, new Rectangle(x - S(1), S(48), w - S(110), S(46)), valCol, L);
+            if (cur is float vv && IsTemp)
+                TextRenderer.DrawText(g, Theme.Status(vv, Sensor), BadgeFont, new Rectangle(x + w - S(110), S(54), S(110), S(18)), valCol, R);
+            TextRenderer.DrawText(g, mm, TinyFont, new Rectangle(x + w - S(170), S(73), S(170), S(16)), Theme.Muted, R);
+            if (IsTemp && cur is float t2) TileArt.Scale(g, new Rectangle(x, S(99), w, S(6)), t2, TempScales.KeyFor(Sensor), k);
+            else if (cur is float p2 && IsPercent) TileArt.Bar(g, new Rectangle(x, S(99), w, S(6)), p2, _accent);
+            DrawGraph(g, new Rectangle(x, S(120), w, Height - S(134)), _accent, k);
         }
 
         if (Dimmed)
@@ -294,17 +319,6 @@ sealed class SensorTile : Control
             TextRenderer.DrawText(g, "ausgeblendet", BadgeFont, new Rectangle(0, 0, Width, Height), Theme.Muted,
                 TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
-    }
-
-    void DrawBadge(Graphics g, string text, Color col, Point rightTop, float k)
-    {
-        var sz = TextRenderer.MeasureText(text, BadgeFont);
-        var r = new Rectangle(rightTop.X - sz.Width - (int)(16 * k), rightTop.Y, sz.Width + (int)(16 * k), (int)(22 * k));
-        using (var p = Gfx.RoundRect(r, r.Height / 2))
-        using (var b = new SolidBrush(Color.FromArgb(40, col)))
-            g.FillPath(b, p);
-        TextRenderer.DrawText(g, text, BadgeFont, r, col,
-            TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
     }
 
     /// Gleitender Mittelwert: nimmt das Sekunden-Rauschen der Sensoren raus
@@ -359,15 +373,7 @@ sealed class SensorTile : Control
     float? _lo, _hi;   // Skala mit Trägheit
 
     /// Wert für die große Zahl: Mittel der letzten 3 Sekunden (flackert nicht)
-    float? Display()
-    {
-        var d = _hist.Get(Sensor);
-        if (d.Length == 0) return Sensor.Value;
-        int n = Math.Min(3, d.Length);
-        float sum = 0;
-        for (int i = d.Length - n; i < d.Length; i++) sum += d[i];
-        return sum / n;
-    }
+    float? Display() => _hist.Mean(Sensor, 3) ?? Sensor.Value;
 
     void DrawGraph(Graphics g, Rectangle gr, Color col, float k)
     {
@@ -412,10 +418,10 @@ sealed class SensorTile : Control
         }
         using (var basePen = new Pen(Theme.Grid))
             g.DrawLine(basePen, gr.Left, gr.Bottom, gr.Right, gr.Bottom);
-        // Zeitraum der Kurve (unten links), damit klar ist, wie weit sie zurückreicht
+        // Zeitraum der Kurve (oben rechts), damit klar ist, wie weit sie zurückreicht
         TextRenderer.DrawText(g, $"−{HistoryStore.WindowText(UiState.Instance.TileMinutes)}", TinyFont,
-            new Rectangle(gr.Left + (int)(2 * k), gr.Bottom - (int)(14 * k), (int)(60 * k), (int)(13 * k)), Color.FromArgb(140, Theme.Muted),
-            TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.Bottom);
+            new Rectangle(gr.Right - (int)(62 * k), gr.Top + (int)(2 * k), (int)(60 * k), (int)(13 * k)), Theme.Muted,
+            TextFormatFlags.NoPrefix | TextFormatFlags.Right | TextFormatFlags.Top | TextFormatFlags.NoPadding);
 
         float dx = gr.Width / (float)(HistoryStore.MaxPoints - 1);
 
@@ -480,10 +486,9 @@ sealed class SensorTile : Control
 // ===========================================================================
 // Lüfter-Kachel: alle Lüfter/Pumpen mit Drehzahl, Leistung und kleinem Verlauf
 // ===========================================================================
-sealed class FansTile : Control
+sealed class FansTile : Control, IGridTile
 {
-    Font TitleS => Dpi.F("Segoe UI Semibold", 10f, this);
-    Font TitleM => Dpi.F("Segoe UI Semibold", 12f, this);
+    Font TitleM => Dpi.F("Segoe UI Semibold", 10.5f, this);
     Font SubFont => Dpi.F("Segoe UI", 8.5f, this);
     Font NameFont => Dpi.F("Segoe UI", 9f, this);
     Font RpmFont => Dpi.F("Segoe UI Semibold", 10f, this);
@@ -511,20 +516,13 @@ sealed class FansTile : Control
     float K => Dpi.K(this);
     int S(float px) => (int)(px * K);
 
-    protected override void OnCreateControl() { base.OnCreateControl(); ApplySize(); }
-    protected override void OnParentChanged(EventArgs e) { base.OnParentChanged(e); ApplySize(); }
-
-    void ApplySize()
+    /// Eine Zeile je Lüfter; so viele halbe Kachelhöhen, wie dafür nötig sind
+    public (int Cols, int Rows) Span(int maxCols)
     {
-        int rows = Math.Max(1, _ctl.Channels.Count);
-        Size = TileSize switch
-        {
-            TileSize.Small => new Size(S(196), S(112)),
-            // so hoch, dass alle Lüfter Platz haben, aber mindestens so hoch wie die anderen Kacheln
-            TileSize.Large => new Size(S(596), Math.Max(S(240), S(66 + rows * 38))),
-            _ => new Size(S(292), Math.Max(S(240), S(66 + rows * 38))),
-        };
-        Margin = new Padding(S(6));
+        if (TileSize == TileSize.Small) return (1, 1);
+        bool wide = TileSize == TileSize.Large && maxCols > 1;
+        int need = 54 + _ctl.Channels.Count * (wide ? 29 : 38) + 8;
+        return (wide ? 2 : 1, Math.Max(2, (need + 12 + 119) / 120));
     }
 
     protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
@@ -544,66 +542,55 @@ sealed class FansTile : Control
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         g.Clear(Theme.Background);
 
-        var rect = new Rectangle(0, 0, Width - 1, Height - 1);
-        using (var path = Gfx.RoundRect(rect, S(12)))
-        {
-            using var bg = new SolidBrush(_hover ? Theme.CardHero : Theme.Card);
-            g.FillPath(bg, path);
-            var oldClip = g.Clip;
-            g.SetClip(path);
-            using (var acc = new SolidBrush(Accent)) g.FillRectangle(acc, 0, 0, Width, S(3));
-            g.Clip = oldClip;
-            using var border = new Pen(_hover ? Color.FromArgb(120, Accent) : Theme.Border);
-            g.DrawPath(border, path);
-        }
+        TileArt.Card(g, this, _hover, Accent, k);
 
         const TextFormatFlags L = TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
         const TextFormatFlags R = TextFormatFlags.NoPrefix | TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
 
         var chans = _ctl.Channels;
-        string profile = $"Profil: {Profiles.Get(_ctl.Profile).Title}";
+        int x = S(16), w = Width - S(32);
+        string profile = Profiles.Get(_ctl.Profile).Title;
+        int pw = Math.Min(w / 2, Ui.TextWidth(g, profile, SubFont) + S(4));
+        TileArt.Dot(g, Accent, x, S(18), k);
+        TextRenderer.DrawText(g, "Lüfter & Pumpen", TitleM, new Rectangle(x + S(14), S(10), w - S(18) - pw, S(22)), Theme.Text, L);
+        TextRenderer.DrawText(g, profile, SubFont, new Rectangle(x + w - pw, S(11), pw, S(20)), Theme.Muted, R);
 
         if (TileSize == TileSize.Small)
         {
-            TextRenderer.DrawText(g, "Lüfter & Pumpen", TitleS, new Rectangle(S(14), S(10), Width - S(28), S(20)), Accent, L);
-            TextRenderer.DrawText(g, profile, SubFont, new Rectangle(S(14), S(30), Width - S(28), S(16)), Theme.Muted, L);
             var fans = chans.Where(c => c.Kind == FanKind.Fan && c.Rpm?.Value is float).ToList();
             string big = fans.Count > 0 ? $"Ø {fans.Average(c => c.Rpm!.Value ?? 0):N0}" : "–";
-            TextRenderer.DrawText(g, big, ValueS, new Rectangle(S(10), S(52), Width - S(20), S(44)), Theme.Text, L);
-            TextRenderer.DrawText(g, "U/min", SubFont, new Rectangle(S(100), S(68), Width - S(114), S(18)), Theme.Muted, R);
+            TextRenderer.DrawText(g, big, ValueS, new Rectangle(x, S(36), w, S(44)), Theme.Text, L);
+            TextRenderer.DrawText(g, "U/min", SubFont, new Rectangle(x + w - S(60), S(52), S(60), S(18)), Theme.Muted, R);
             return;
         }
 
-        TextRenderer.DrawText(g, "Lüfter & Pumpen", TitleM, new Rectangle(S(16), S(12), Width - S(32), S(24)), Accent, L);
-        TextRenderer.DrawText(g, profile, SubFont, new Rectangle(S(16), S(36), Width - S(32), S(16)), Theme.Muted, L);
-
-        int y = S(62);
-        int rowH = S(38);
-        bool wide = TileSize == TileSize.Large;
-        int nameW = wide ? S(190) : Width - S(140);
+        bool wide = Width >= S(480);
+        int y = S(44), rowH = Math.Clamp((Height - S(54)) / Math.Max(1, chans.Count), wide ? S(26) : S(36), wide ? S(36) : S(48));
         foreach (var ch in chans)
         {
             float? rpm = ch.Rpm?.Value;
             float pct = ch.Output >= 0 ? ch.Output : (ch.Readback ?? 0);
-            string kind = ch.Kind == FanKind.Pump ? "Pumpe" : "";
-
-            // Zeile 1: Name + Drehzahl
-            TextRenderer.DrawText(g, ch.DisplayName + (kind != "" ? "  · Pumpe" : ""), NameFont,
-                new Rectangle(S(16), y, nameW, S(18)), Theme.Text, L);
-            TextRenderer.DrawText(g, rpm is float r ? $"{r:N0} U/min" : "–", RpmFont,
-                new Rectangle(Width - S(136), y, S(120), S(18)), Theme.Text, R);
-
-            // Zeile 2: Leistungsbalken links, Drehzahl-Verlauf rechts daneben
-            int barW = wide ? S(120) : S(70);
-            var bar = new Rectangle(S(16), y + S(23), barW, S(6));
-            using (var bb = new SolidBrush(Theme.Grid)) g.FillRectangle(bb, bar);
-            using (var bf = new SolidBrush(Accent))
-                g.FillRectangle(bf, bar.X, bar.Y, (int)(bar.Width * Math.Clamp(pct, 0, 100) / 100f), bar.Height);
-            TextRenderer.DrawText(g, $"{pct:0} %", SubFont, new Rectangle(bar.Right + S(6), y + S(18), S(40), S(16)), Theme.Muted, L);
-
-            var spark = new Rectangle(bar.Right + S(50), y + S(19), Width - bar.Right - S(66), S(14));
-            DrawSpark(g, spark, ch.Rpm, k);
-
+            string name = ch.DisplayName + (ch.Kind == FanKind.Pump && !ch.DisplayName.Contains("Pumpe", StringComparison.OrdinalIgnoreCase) ? "  ·  Pumpe" : "");
+            string speed = rpm is float r ? $"{r:N0} U/min" : "–";
+            if (wide)
+            {
+                int nameW = (int)(w * 0.28f), sparkW = (int)(w * 0.2f), rpmW = S(96), pctW = S(44);
+                int barX = x + nameW + S(10), barW = w - nameW - sparkW - rpmW - pctW - S(34);
+                TextRenderer.DrawText(g, name, NameFont, new Rectangle(x, y, nameW, rowH), Theme.Text, L);
+                TileArt.Bar(g, new Rectangle(barX, y + rowH / 2 - S(4), barW, S(7)), pct, Accent);
+                TextRenderer.DrawText(g, $"{pct:0} %", SubFont, new Rectangle(barX + barW + S(2), y, pctW, rowH), Theme.Muted, R);
+                DrawSpark(g, new Rectangle(x + w - rpmW - sparkW, y + S(5), sparkW, rowH - S(11)), ch.Rpm, k);
+                TextRenderer.DrawText(g, speed, RpmFont, new Rectangle(x + w - rpmW, y, rpmW, rowH), Theme.Text, R);
+            }
+            else
+            {
+                TextRenderer.DrawText(g, name, NameFont, new Rectangle(x, y, w - S(92), S(18)), Theme.Text, L);
+                TextRenderer.DrawText(g, speed, RpmFont, new Rectangle(x + w - S(90), y, S(90), S(18)), Theme.Text, R);
+                int barW = (int)(w * 0.32f);
+                TileArt.Bar(g, new Rectangle(x, y + S(23), barW, S(6)), pct, Accent);
+                TextRenderer.DrawText(g, $"{pct:0} %", SubFont, new Rectangle(x + barW + S(8), y + S(18), S(40), S(16)), Theme.Muted, L);
+                DrawSpark(g, new Rectangle(x + barW + S(54), y + S(19), w - barW - S(54), S(14)), ch.Rpm, k);
+            }
             y += rowH;
         }
     }
@@ -635,67 +622,70 @@ sealed class FansTile : Control
     }
 }
 
-// ===========================================================================
-// Kopfzeile einer Seite: Titel links, Knöpfe rechts
-// ===========================================================================
-sealed class PageBar : Panel
+/// Gemeinsames Aussehen der Kacheln
+static class TileArt
 {
-    public PageBar(string title, string hint, float k)
+    public static void Card(Graphics g, Control c, bool hover, Color accent, float k)
     {
-        Height = (int)(56 * k);
-        BackColor = Theme.Background;
-        Padding = new Padding((int)(6 * k), (int)(10 * k), (int)(6 * k), (int)(6 * k));
-        var t = new Label
-        {
-            Text = title,
-            Font = new Font("Segoe UI Semibold", 15f),
-            ForeColor = Theme.Text,
-            AutoSize = true,
-            Dock = DockStyle.Left,
-            TextAlign = ContentAlignment.MiddleLeft,
-            Padding = new Padding(0, (int)(4 * k), (int)(12 * k), 0),
-        };
-        var h = new Label
-        {
-            Text = hint,
-            ForeColor = Theme.Muted,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft,
-            AutoEllipsis = true,
-        };
-        Controls.Add(h);
-        Controls.Add(t);
+        using var path = Gfx.RoundRect(new Rectangle(0, 0, c.Width - 1, c.Height - 1), (int)(12 * k));
+        using var bg = new SolidBrush(hover ? FlatBtn.Blend(Theme.Card, Theme.CardHero, 0.6f) : Theme.Card);
+        g.FillPath(bg, path);
+        using var border = new Pen(hover ? FlatBtn.Blend(Theme.Border, accent, 0.5f) : Theme.Border);
+        g.DrawPath(border, path);
     }
 
-    public void AddRight(Control c)
+    public static void Dot(Graphics g, Color c, int x, int y, float k)
     {
-        c.Dock = DockStyle.Right;
-        Controls.Add(c);
-        c.BringToFront();
-        foreach (Control x in Controls) if (x.Dock == DockStyle.Fill) x.BringToFront();
+        using var b = new SolidBrush(c);
+        g.FillEllipse(b, x, y, 8 * k, 8 * k);
     }
 
-    public static Button Button(string text, float k, int width = 180)
+    public static void Bar(Graphics g, Rectangle r, float pct, Color col)
     {
-        var b = new Button
-        {
-            Text = text,
-            Width = (int)(width * k),
-            FlatStyle = FlatStyle.Flat,
-            ForeColor = Theme.Text,
-            BackColor = Theme.Card,
-            Cursor = Cursors.Hand,
-        };
-        b.FlatAppearance.BorderColor = Theme.Border;
-        b.FlatAppearance.MouseOverBackColor = Theme.CardHero;
-        return b;
+        using (var p = Gfx.RoundRect(r, r.Height / 2)) using (var b = new SolidBrush(Theme.Grid)) g.FillPath(b, p);
+        int w = (int)(r.Width * Math.Clamp(pct, 0, 100) / 100f);
+        if (w < r.Height) return;
+        using (var p = Gfx.RoundRect(new Rectangle(r.X, r.Y, w, r.Height), r.Height / 2)) using (var b = new SolidBrush(col)) g.FillPath(b, p);
     }
+
+    /// Temperatur-Leiste mit den vier Bereichen kühl / normal / warm / heiß und einer Marke beim aktuellen Wert
+    public static void Scale(Graphics g, Rectangle r, float t, string key, float k)
+    {
+        var s = TempScales.Get(key);
+        float span = Math.Max(10, s.Hot - s.Normal), lo = Math.Max(0, s.Normal - span * 0.9f), hi = s.Hot + span * 0.4f;
+        float X(float v) => r.X + Math.Clamp((v - lo) / (hi - lo), 0, 1) * r.Width;
+        var stops = new[] { lo, s.Normal, s.Warm, s.Hot, hi };
+        int level = TempScales.Level(t, key);
+        float gap = 1.5f * k;
+        for (int i = 0; i < 4; i++)
+        {
+            float a = X(stops[i]) + (i > 0 ? gap : 0), b = X(stops[i + 1]) - (i < 3 ? gap : 0);
+            if (b - a < 2) continue;
+            using var br = new SolidBrush(Color.FromArgb(i == level ? 190 : 75, TempScales.Color(i)));
+            using var p = Gfx.RoundRect(new Rectangle((int)a, r.Y, (int)(b - a), r.Height), r.Height / 2);
+            g.FillPath(br, p);
+        }
+        float x = Math.Clamp(X(t), r.X + 2 * k, r.Right - 2 * k);
+        using var mark = new SolidBrush(Theme.Text);
+        using var mp = Gfx.RoundRect(new Rectangle((int)(x - 2 * k), (int)(r.Y - 4 * k), (int)(4 * k), (int)(r.Height + 8 * k)), (int)(2 * k));
+        g.FillPath(mark, mp);
+    }
+}
+
+static class PageBar
+{
+    public static Button Button(string text, float k, int width = 180) => new FlatBtn
+    {
+        Text = text,
+        Width = (int)(width * k),
+        BackColor = Theme.CardHero,
+    };
 }
 
 // ===========================================================================
 // Übersicht: frei zusammenstellbare Kacheln
 // ===========================================================================
-sealed class DashboardView : FlowLayoutPanel
+sealed class DashboardView : PagePanel
 {
     readonly IComputer _computer;
     readonly HistoryStore _hist;
@@ -703,7 +693,6 @@ sealed class DashboardView : FlowLayoutPanel
     readonly Func<Control?> _banner;
     readonly List<Control> _tiles = new();
     readonly List<SensorTable> _tables = new();
-    readonly List<Control> _full = new();
 
     float K => Dpi.K(this);
     int S(float px) => (int)(px * K);
@@ -717,12 +706,6 @@ sealed class DashboardView : FlowLayoutPanel
         _hist = hist;
         _open = open;
         _banner = banner;
-        AutoScroll = true;
-        BackColor = Theme.Background;
-        Padding = new Padding(S(12), S(6), S(12), S(12));
-        Resize += (_, _) => ResizeFull();
-        DarkMode.Use(this);
-        DarkMode.NoHorizontalScroll(this);
 
         var ui = UiState.Instance;
         if (!ui.TilesInitialized)
@@ -743,36 +726,10 @@ sealed class DashboardView : FlowLayoutPanel
         Rebuild();
     }
 
-    void AddFull(Control c)
+    public override void BuildHead(PageHead head)
     {
-        _full.Add(c);
-        Controls.Add(c);
-        SetFlowBreak(c, true);
-    }
-
-    void ResizeFull()
-    {
-        int w = DarkMode.FullWidth(this, S(16));
-        foreach (var c in _full) c.Width = w;
-    }
-
-    public void Rebuild()
-    {
-        SuspendLayout();
-        var old = Controls.Cast<Control>().ToList();
-        Controls.Clear();
-        foreach (var c in old) c.Dispose();
-        _tiles.Clear();
-        _tables.Clear();
-        _full.Clear();
-
-        if (_banner() is Control b) AddFull(b);
-
-        var bar = new PageBar("Übersicht", "Kachel anklicken öffnet die Detailseite  ·  Rechtsklick: Größe, Position, entfernen", K)
-        {
-            Margin = new Padding(S(6), S(4), S(6), S(2)),
-        };
-        var window = PageBar.Button($"Verlauf: {HistoryStore.WindowText(UiState.Instance.TileMinutes)} ▾", K);
+        head.Subtitle = "Kachel anklicken: Details  ·  Rechtsklick: Größe, Position, entfernen";
+        var window = PageBar.Button($"Verlauf: {HistoryStore.WindowText(UiState.Instance.TileMinutes)} ▾", K, 130);
         window.Click += (_, _) =>
         {
             var m = new ContextMenuStrip();
@@ -788,13 +745,23 @@ sealed class DashboardView : FlowLayoutPanel
                 };
                 m.Items.Add(it);
             }
+            m.Closed += (_, _) => BeginInvoke(m.Dispose);
             m.Show(window, new Point(0, window.Height));
         };
-        bar.AddRight(window);
-        var customize = PageBar.Button("Übersicht anpassen …", K);
+        head.AddRight(window);
+        var customize = PageBar.Button("Übersicht anpassen …", K, 160);
         customize.Click += (_, _) => Customize();
-        bar.AddRight(customize);
-        AddFull(bar);
+        head.AddRight(customize);
+    }
+
+    public void Rebuild() => Refill(Build);
+
+    void Build()
+    {
+        _tiles.Clear();
+        _tables.Clear();
+
+        if (_banner() is Control b) AddFull(b);
 
         var tiles = UiState.Instance.Tiles;
         foreach (var cfg in tiles.ToList())
@@ -817,18 +784,13 @@ sealed class DashboardView : FlowLayoutPanel
                 Margin = new Padding(S(10), S(16), 0, 0),
             };
             Controls.Add(hint);
-            SetFlowBreak(hint, true);
         }
-        else SetFlowBreak(_tiles[^1], true);
 
         // ----- Sensor-Bereiche der ausgewählten Bauteile -----
         var sections = UiState.Instance.DashboardSections;
         foreach (var hw in _computer.Hardware.OrderBy(h => MainForm.Order(h.HardwareType))
                                              .Where(h => sections.Contains(h.Identifier.ToString())))
             AddSensorSection(hw);
-
-        ResizeFull();
-        ResumeLayout();
     }
 
     void AddSensorSection(IHardware hw)
@@ -853,7 +815,6 @@ sealed class DashboardView : FlowLayoutPanel
         AddFull(header);
 
         // Temperatur-Graphen
-        SensorTile? last = null;
         foreach (var s in all.Where(x => x is DeltaSensor || MainForm.IsUsefulTemp(x)))
         {
             string sub = s.Hardware.Name != hw.Name ? s.Hardware.Name : cat;
@@ -867,9 +828,7 @@ sealed class DashboardView : FlowLayoutPanel
             _tiles.Add(tile);
             Controls.Add(tile);
             header.AddContent(tile);
-            last = tile;
         }
-        if (last != null) SetFlowBreak(last, true);
 
         // Alle Werte
         var table = new SensorTable(hw, all, accent) { IsHidden = s => UiState.Instance.IsHidden(s.Identifier.ToString()) };
@@ -988,7 +947,7 @@ sealed class DashboardView : FlowLayoutPanel
 // ===========================================================================
 // Detailseite eines Bauteils: nur dessen Graphen und Werte
 // ===========================================================================
-sealed class ComponentPage : FlowLayoutPanel
+sealed class ComponentPage : PagePanel
 {
     readonly IComputer _computer;
     readonly IHardware _hw;
@@ -996,7 +955,8 @@ sealed class ComponentPage : FlowLayoutPanel
     readonly Action _back;
     readonly Action<ISensor> _pin;
     readonly List<SensorTile> _tiles = new();
-    readonly List<Control> _full = new();
+    PageHead? _head;
+    LinkLabel? _link;
     SensorTable? _table;
     bool _showHidden;
 
@@ -1012,26 +972,37 @@ sealed class ComponentPage : FlowLayoutPanel
         _hist = hist;
         _back = back;
         _pin = pin;
-        AutoScroll = true;
-        BackColor = Theme.Background;
-        Padding = new Padding(S(12), S(6), S(12), S(12));
-        Resize += (_, _) => ResizeFull();
-        DarkMode.Use(this);
-        DarkMode.NoHorizontalScroll(this);
-        Build();
+        Refill(Build);
     }
 
-    void AddFull(Control c)
+    public override void BuildHead(PageHead head)
     {
-        _full.Add(c);
-        Controls.Add(c);
-        SetFlowBreak(c, true);
+        _head = head;
+        head.Subtitle = _hw.Name;
+        var back = PageBar.Button("←  Übersicht", K, 110);
+        back.Click += (_, _) => _back();
+        head.SetLeft(back);
+        // Nur wenn etwas ausgeblendet ist: gut lesbarer Link zum Ein-/Ausblenden
+        _link = new LinkLabel
+        {
+            LinkColor = Theme.Accent,
+            ActiveLinkColor = Theme.Text,
+            LinkBehavior = LinkBehavior.HoverUnderline,
+            TextAlign = ContentAlignment.MiddleRight,
+            Width = S(230),
+            UseMnemonic = false,
+        };
+        _link.Click += (_, _) => { _showHidden = !_showHidden; BeginInvoke(() => Refill(Build)); };
+        head.AddRight(_link);
+        UpdateLink();
     }
 
-    void ResizeFull()
+    int _hiddenCount;
+    void UpdateLink()
     {
-        int w = DarkMode.FullWidth(this, S(16));
-        foreach (var c in _full) c.Width = w;
+        if (_link == null || _head == null) return;
+        _link.Text = _showHidden ? "Ausgeblendete wieder verstecken" : $"{_hiddenCount} ausgeblendete einblenden";
+        _head.ShowRight(_link, _hiddenCount > 0 || _showHidden);
     }
 
     static bool Hidden(ISensor s) => UiState.Instance.IsHidden(s.Identifier.ToString());
@@ -1039,53 +1010,25 @@ sealed class ComponentPage : FlowLayoutPanel
     void ToggleHidden(ISensor s)
     {
         UiState.Instance.ToggleHidden(s.Identifier.ToString());
-        BeginInvoke(Build);
+        BeginInvoke(() => Refill(Build));
     }
 
     void Build()
     {
-        SuspendLayout();
-        int scroll = VerticalScroll.Value;
-        var old = Controls.Cast<Control>().ToList();
-        Controls.Clear();
-        foreach (var c in old) c.Dispose();
         _tiles.Clear();
-        _full.Clear();
+        _table = null;
 
         string cat = Hw.Category(_hw);
         var accent = Theme.ForCategory(cat);
         var all = MainForm.AllSensors(_hw).Where(s => s.Value.HasValue && !Hw.IsEmptyFanPort(s)).ToList();
-        int hiddenCount = all.Count(Hidden);
-
-        var bar = new PageBar($"{cat}", _hw.Name, K) { Margin = new Padding(S(6), S(4), S(6), S(2)) };
-        var back = PageBar.Button("←  Übersicht", K, 130);
-        back.Click += (_, _) => _back();
-        // Nur wenn etwas ausgeblendet ist: gut lesbarer Link zum Ein-/Ausblenden
-        if (hiddenCount > 0 || _showHidden)
-        {
-            var link = new LinkLabel
-            {
-                Text = _showHidden ? "Ausgeblendete wieder verstecken" : $"{hiddenCount} ausgeblendete einblenden",
-                LinkColor = Theme.Accent,
-                ActiveLinkColor = Theme.Text,
-                LinkBehavior = LinkBehavior.HoverUnderline,
-                TextAlign = ContentAlignment.MiddleRight,
-                Width = S(230),
-                UseMnemonic = false,
-            };
-            link.Click += (_, _) => { _showHidden = !_showHidden; BeginInvoke(Build); };
-            bar.AddRight(link);
-            bar.AddRight(new Panel { Width = S(12), BackColor = Theme.Background });
-        }
-        bar.AddRight(back);
-        AddFull(bar);
+        _hiddenCount = all.Count(Hidden);
+        UpdateLink();
 
         // ----- Temperatur-Graphen -----
         var temps = all.Where(x => x is DeltaSensor || MainForm.IsUsefulTemp(x)).Where(s => _showHidden || !Hidden(s)).ToList();
         if (temps.Count > 0)
         {
             AddFull(new SectionHeader("Temperaturen", accent) { Height = S(36), Margin = new Padding(S(6), S(8), S(6), S(2)) });
-            SensorTile? last = null;
             foreach (var s in temps)
             {
                 string sub = s.Hardware.Name != _hw.Name ? s.Hardware.Name : cat;
@@ -1101,9 +1044,7 @@ sealed class ComponentPage : FlowLayoutPanel
                 tile.ContextMenuStrip = m;
                 _tiles.Add(tile);
                 Controls.Add(tile);
-                last = tile;
             }
-            if (last != null) SetFlowBreak(last, true);
         }
 
         // ----- Alle Werte -----
@@ -1117,9 +1058,6 @@ sealed class ComponentPage : FlowLayoutPanel
             AddFull(_table);
         }
 
-        ResizeFull();
-        ResumeLayout();
-        try { VerticalScroll.Value = Math.Min(scroll, VerticalScroll.Maximum); PerformLayout(); } catch { }
     }
 
     public void RefreshValues()
@@ -1215,7 +1153,7 @@ sealed class CustomizeDialog : Form
         var down = Btn("▼  Nach hinten", S(630), by, 120);
         var remove = Btn("Entfernen", S(756), by, 128);
         var sizeLbl = new Label { Text = "Größe:", ForeColor = Theme.Muted, AutoSize = true, Location = new Point(S(504), by + S(46)), Anchor = AnchorStyles.Bottom | AnchorStyles.Left };
-        _size = new ComboBox
+        _size = new DarkCombo
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
             FlatStyle = FlatStyle.Flat,
@@ -1256,7 +1194,7 @@ sealed class CustomizeDialog : Form
         reset.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
         ok.Anchor = cancel.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
         ok.BackColor = Theme.Accent;
-        ok.ForeColor = Color.FromArgb(10, 20, 40);
+        ok.ForeColor = Theme.AccentInk;
 
         Controls.AddRange(new Control[] { leftTitle, _tree, rightTitle, _list, sizeLbl, _size });
 

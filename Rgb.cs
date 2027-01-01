@@ -46,6 +46,14 @@ static class Hid
             NumberFeatureButtonCaps, NumberFeatureValueCaps, NumberFeatureDataIndices;
     }
 
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CancelIoEx(SafeFileHandle h, IntPtr overlapped);
+
+    /// Hängenden Zugriff auf ein USB-Gerät abbrechen
+    public static void Cancel(SafeFileHandle h)
+    {
+        try { if (!h.IsClosed) CancelIoEx(h, IntPtr.Zero); } catch { }
+    }
+
     public sealed class Device : IDisposable
     {
         public required FileStream Stream { get; init; }
@@ -212,7 +220,8 @@ sealed class PolychromeUsb : IDisposable
         "Chipsatz-Beleuchtung", "I/O-Abdeckung", "Platinen-Beleuchtung", "ARGB-Anschluss 3 / Audio",
     };
 
-    readonly Hid.Device _dev;
+    Hid.Device _dev;
+    DateTime _lastReopen;
     readonly object _gate = new();
     readonly byte[] _ledCfg = new byte[8];
     public List<RgbZone> Zones { get; } = new();
@@ -220,11 +229,25 @@ sealed class PolychromeUsb : IDisposable
 
     PolychromeUsb(Hid.Device dev) => _dev = dev;
 
+    static Hid.Device? Open() => Hid.Open(0x26CE, new ushort[] { 0x01A2, 0x01A6 });
+
+    /// USB-Verbindung verloren (Energiesparmodus, Treiber): höchstens alle 10 s neu öffnen
+    bool Reopen()
+    {
+        if ((DateTime.Now - _lastReopen).TotalSeconds < 10) return false;
+        _lastReopen = DateTime.Now;
+        _dev.Dispose();
+        if (Open() is not Hid.Device d) return false;
+        _dev = d;
+        RgbSettings.Log("Polychrome USB neu verbunden");
+        return true;
+    }
+
     public static PolychromeUsb? Probe()
     {
         try
         {
-            var dev = Hid.Open(0x26CE, new ushort[] { 0x01A2, 0x01A6 });
+            var dev = Open();
             if (dev == null) return null;
             var p = new PolychromeUsb(dev);
             if (!p.ReadConfig()) { dev.Dispose(); return null; }
@@ -240,6 +263,8 @@ sealed class PolychromeUsb : IDisposable
     {
         lock (_gate)
         {
+            bool second = false;
+        again:
             try
             {
                 var buf = new byte[_dev.OutLength];
@@ -250,6 +275,13 @@ sealed class PolychromeUsb : IDisposable
                 int n = _dev.Stream.ReadAsync(inBuf, 0, inBuf.Length, cts.Token).GetAwaiter().GetResult();
                 LastError = null;
                 return n > 1 ? inBuf[1..n] : null;
+            }
+            // Zeitüberschreitung: Befehl kam evtl. an -> nicht wiederholen (der Controller speichert jede Änderung)
+            catch (OperationCanceledException) { LastError = "keine Antwort"; return null; }
+            catch (Exception) when (!second && Reopen())
+            {
+                second = true;
+                goto again;
             }
             catch (Exception ex)
             {
@@ -456,6 +488,8 @@ sealed class RgbSettings
     public List<RgbGroup> Groups { get; set; } = new();
     /// Nollie-Speicher: was der Nollie ohne Toast Temperatur und beim Hochfahren zeigt
     public NollieHwSettings NollieHw { get; set; } = new();
+    /// Zuletzt über OpenRGB gefundene Geräte – fehlt eines, wird OpenRGB einmal neu gestartet
+    public List<string> KnownOpenRgb { get; set; } = new();
     /// Mainboard-Beleuchtung ganz aus (z. B. wenn alle Lüfter am Nollie hängen)
     public bool BoardOff { get; set; }
     /// Reiter RGB: erweiterte Einstellungen aufgeklappt
@@ -500,12 +534,29 @@ sealed class RgbSettings
         return new();
     }
 
+    /// Momentaufnahme für den Effekt-Thread: die Oberfläche darf Gruppen ändern, während gezeichnet wird
+    public sealed record Layout(RgbGroup[] Groups, Dictionary<string, int> GroupOf, Dictionary<string, int> FanCount, HashSet<string> SwapRG);
+    volatile Layout? _layout;
+
+    public Layout Current => _layout ?? Publish();
+
+    Layout Publish()
+    {
+        var groups = Groups.Select(g => new RgbGroup { Name = g.Name, Members = g.Members.ToList(), Effect = g.Effect, Continuous = g.Continuous, Flow = g.Flow }).ToArray();
+        var of = new Dictionary<string, int>();
+        for (int i = 0; i < groups.Length; i++) foreach (var m in groups[i].Members) of.TryAdd(m, i);
+        return _layout = new Layout(groups, of, new(FanCount), SwapRG.ToHashSet());
+    }
+
+    static readonly object _saveGate = new();
+
     public void Save()
     {
+        try { Publish(); } catch { _layout = null; }
         try
         {
             Directory.CreateDirectory(Dir);
-            SafeFile.Write(FilePath, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+            lock (_saveGate) SafeFile.Write(FilePath, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch { }
     }
@@ -522,10 +573,12 @@ sealed class RgbSettings
 // ---------------------------------------------------------------------------
 sealed class RgbService
 {
-    public PolychromeUsb? Device { get; }
+    public PolychromeUsb? Device { get; private set; }
+    /// Eigene Effekte aktiv? Ohne Mainboard-Controller immer – aber ohne die gespeicherte Einstellung zu ändern
+    /// (sonst ging „Mainboard-Effekte“ verloren, wenn der Controller beim Start einmal nicht gefunden wurde)
+    public bool Custom => Settings.Custom || Device == null;
     public List<IRgbTarget> Targets { get; } = new();
     public OpenRgbClient OpenRgb { get; } = new();
-    IteKeyboardTarget? _keyboard;
     /// Geräte haben sich geändert (OpenRGB verbunden, Oasis gefunden …)
     public event Action? TargetsChanged;
     public RgbSettings Settings { get; }
@@ -564,7 +617,7 @@ sealed class RgbService
         NightFactor = night ? Math.Clamp(Settings.NightLevel, 5, 100) / 100f : 1f;
 
         if (Device == null) return;
-        bool boardHw = !Settings.Custom || BoardNative;
+        bool boardHw = !Custom || BoardNative;
         // Mainboard mit eigenen Effekten: Warnlicht als EIN Befehl (eingebautes Blitzen in Rot), danach zurück
         if (boardHw && alarm != _boardAlarm)
         {
@@ -583,30 +636,53 @@ sealed class RgbService
     void ReapplyBoard()
     {
         _lastTempColor.Clear();
-        if (Settings.Custom) ApplyBoardFromCustom(); else ApplyAll();
+        if (Custom) ApplyBoardFromCustom(); else ApplyAll();
     }
 
     static Color Dim(Color c, float f) => f >= 1 ? c : Color.FromArgb((int)(c.R * f), (int)(c.G * f), (int)(c.B * f));
 
     public RgbService(PolychromeUsb? dev, Func<KeySensors?> keys)
     {
-        Device = dev;
-        if (dev != null) Targets.Add(new PolychromeTarget(dev, () => Settings?.BoardPerLed == true, z => Settings?.BoardZonesOff.Contains(z) != true, () => Settings?.BoardFps ?? 10));
-        _keyboard = IteKeyboardTarget.Probe();
-        Task.Run(Diagnose);
-        if (_keyboard != null) Targets.Add(_keyboard);
-        if (Ite8291Keyboard.Probe() is Ite8291Keyboard k8291) Targets.Add(k8291);
-        if (Ite8291Lightbar.Probe() is Ite8291Lightbar lb) Targets.Add(lb);
         _keys = keys;
         Settings = RgbSettings.Load();
-        if (NollieTarget.Probe(() => Settings.NollieLeds) is NollieTarget nol) Targets.Add(nol);
-        if (dev != null) dev.SwapRgFix = Settings.SwapRG.Contains("polychrome");
         Engine = new EffectEngine(this);
-        if (dev == null) Settings.Custom = true;   // ohne Mainboard-Controller gibt es nur eigene Effekte
-        if (Settings.Custom) Engine.Start();
-        if (!Settings.Custom ? Settings.ApplyOnStart : BoardNative) Task.Run(() => { if (Settings.Custom) ApplyBoardFromCustom(); else ApplyAll(); });
+        if (dev != null) UseBoard(dev);
+#if DEMO
+        Targets.Add(new DemoRgbTarget { Id = "demo1", Name = "Corsair Vengeance RGB", Kind = "OpenRGB", Segments = new[] { 10 } });
+        Targets.Add(new DemoRgbTarget { Id = "demo2", Name = "Nollie 32", Kind = "ARGB-Controller", Segments = new[] { 60, 60, 40, 24 } });
+#endif
+        ProbeHid();
+        Task.Run(Diagnose);
+        if (Custom) Engine.Start();
+        if (!Custom ? Settings.ApplyOnStart : BoardNative) Task.Run(() => { if (Custom) ApplyBoardFromCustom(); else ApplyAll(); });
+        OpenRgb.Changed += Wake;
         new Thread(Discover) { IsBackground = true, Name = "RGB-Suche" }.Start();
-        if (Settings.OpenRgbAuto == true && Settings.Custom) StartOpenRgb();
+        if (Settings.OpenRgbAuto == true && Custom) StartOpenRgb();
+    }
+
+    void UseBoard(PolychromeUsb dev)
+    {
+        dev.SwapRgFix = Settings.SwapRG.Contains("polychrome");
+        Device = dev;
+        lock (Targets) Targets.Insert(0, new PolychromeTarget(dev, () => Settings.BoardPerLed, z => !Settings.BoardZonesOff.Contains(z), () => Settings.BoardFps));
+    }
+
+    /// Fehlende USB-Geräte suchen – nicht nur beim Start: manche melden sich nach dem Hochfahren erst nach einer Weile
+    bool ProbeHid()
+    {
+        bool changed = false;
+        void Try<T>(Func<IRgbTarget?> probe) where T : IRgbTarget
+        {
+            lock (Targets) if (Targets.Any(t => t is T)) return;
+            if (probe() is not IRgbTarget t) return;
+            lock (Targets) Targets.Add(t);
+            changed = true;
+        }
+        Try<IteKeyboardTarget>(IteKeyboardTarget.Probe);
+        Try<Ite8291Keyboard>(Ite8291Keyboard.Probe);
+        Try<Ite8291Lightbar>(Ite8291Lightbar.Probe);
+        Try<NollieTarget>(() => NollieTarget.Probe(() => Settings.NollieLeds));
+        return changed;
     }
 
     public EffectEngine Engine { get; }
@@ -627,58 +703,135 @@ sealed class RgbService
         catch (Exception ex) { RgbSettings.Log("Diagnose: " + ex.Message); }
     }
 
-    /// Im Hintergrund: OpenRGB und Oasis suchen (alle 30 s, falls sie später gestartet werden)
+    readonly AutoResetEvent _wake = new(false);
+    volatile bool _closing;
+    int _boardProbes, _missingTries;
+    bool _openRgbHelped;
+    DateTime _started = DateTime.Now;
+
+    /// Gleich nachsehen statt auf die nächste Runde zu warten
+    public void Wake() => _wake.Set();
+
+    /// Im Hintergrund: fehlende Geräte suchen. Sofort bei USB-Änderungen und OpenRGB-Meldungen, sonst alle 30 s
+    /// (in den ersten zwei Minuten alle 5 s, weil nach dem Hochfahren vieles erst nach und nach bereit ist)
     void Discover()
     {
-        while (true)
+        while (!_closing)
         {
             DiscoverOnce();
-            // alle 30 s – oder sofort, wenn OpenRGB eine geänderte Geräteliste meldet
-            for (int i = 0; i < 15 && !OpenRgb.NeedsRefresh; i++) Thread.Sleep(2000);
+            bool early = (DateTime.Now - _started).TotalSeconds < 120;
+            if (_wake.WaitOne(early || OpenRgb.NeedsRefresh || OpenRgb.Missing > 0 && _missingTries < 4 ? 5000 : 30000))
+                Thread.Sleep(700);   // mehrere Meldungen kurz hintereinander zusammenfassen
         }
     }
 
-    public void RescanNow() => Task.Run(DiscoverOnce);
+    public void RescanNow() => Wake();
 
     readonly object _discoverGate = new();
 
     void DiscoverOnce()
     {
+        if (_closing) return;
         lock (_discoverGate)
         {
             try
             {
-                bool changed = false;
-                // Nollie später eingesteckt / nach dem Start erst bereit
-                if (!HasOwnNollie && NollieTarget.Probe(() => Settings.NollieLeds) is NollieTarget nol)
+                bool changed = ProbeHid();
+                if (Device == null && _boardProbes++ < 6 && PolychromeUsb.Probe() is PolychromeUsb dev)
                 {
-                    lock (Targets) Targets.Add(nol);
+                    UseBoard(dev);
                     changed = true;
+                    if (!Custom) { Engine.Stop(); if (Settings.ApplyOnStart) ApplyAll(); }
+                    else if (BoardNative) ApplyBoardFromCustom();
                 }
-                if (OpenRgb.NeedsRefresh) OpenRgb.Dispose();
-                if (!OpenRgb.Connected && OpenRgb.Connect())
+
+                // OpenRGB abgestürzt oder beendet, obwohl es mitlaufen soll -> wieder starten
+                if (Settings.OpenRgbAuto == true && Custom && !OpenRgb.Connected && OpenRgbManager.RestartIfDied()) _started = DateTime.Now;
+
+                bool retryMissing = OpenRgb.Missing > 0 && _missingTries < 4;
+                if (!OpenRgb.Connected || OpenRgb.NeedsRefresh || retryMissing)
                 {
-                    lock (Targets)
-                    {
-                        Targets.RemoveAll(t => t is OpenRgbTarget);
-                        foreach (var d in OpenRgb.Devices) Targets.Add(new OpenRgbTarget(OpenRgb, d));
-                    }
-                    changed = true;
+                    if (retryMissing) _missingTries++;
+                    bool ok = OpenRgb.Connected ? OpenRgb.Refresh() : OpenRgb.Connect();
+                    if (ok && OpenRgb.Missing == 0) _missingTries = 0;
+                    changed |= SyncOpenRgb(ok);
                 }
-                else if (!OpenRgb.Connected && Targets.Any(t => t is OpenRgbTarget))
-                {
-                    lock (Targets) Targets.RemoveAll(t => t is OpenRgbTarget);
-                    changed = true;
-                }
-                if (false && OasisLink.Instance is OasisLink ol && ol.Connected && !Targets.Any(t => t is OasisLedTarget))
-                {
-                    lock (Targets) Targets.Add(new OasisLedTarget(ol));
-                    changed = true;
-                }
+                CheckExpected();
                 if (changed) TargetsChanged?.Invoke();
             }
             catch (Exception ex) { RgbSettings.Log("Suche: " + ex.Message); }
         }
+    }
+
+    DateTime? _openRgbGone;
+
+    /// OpenRGB-Geräte abgleichen: bekannte behalten (nur neu zuordnen), neue dazu, verschwundene erst nach 45 s entfernen –
+    /// so flackert weder die Beleuchtung noch die Oberfläche, wenn OpenRGB kurz neu einliest
+    bool SyncOpenRgb(bool ok)
+    {
+        bool changed = false;
+        lock (Targets)
+        {
+            var old = Targets.OfType<OpenRgbTarget>().ToList();
+            if (!ok)
+            {
+                if (old.Count == 0) { _openRgbGone = null; return false; }
+                _openRgbGone ??= DateTime.Now;
+                if ((DateTime.Now - _openRgbGone.Value).TotalSeconds < 45) return false;
+                Targets.RemoveAll(t => t is OpenRgbTarget);
+                return true;
+            }
+            _openRgbGone = null;
+            var keep = new HashSet<OpenRgbTarget>();
+            foreach (var (key, dev) in OpenRgbTarget.Keys(OpenRgb.Devices))
+            {
+                if (old.FirstOrDefault(o => o.Name == key) is OpenRgbTarget t) { changed |= !t.Rebind(dev); keep.Add(t); }
+                else { Targets.Add(new OpenRgbTarget(OpenRgb, dev, key)); changed = true; }
+            }
+            changed |= Targets.RemoveAll(t => t is OpenRgbTarget o && old.Contains(o) && !keep.Contains(o)) > 0;
+        }
+        return changed;
+    }
+
+    /// Fehlt ein OpenRGB-Gerät, das zuletzt noch da war, OpenRGB einmal neu starten: es sucht nur beim Start
+    /// und übersieht dabei gelegentlich Geräte, die noch nicht bereit waren
+    void CheckExpected()
+    {
+        if (!OpenRgb.Connected || OpenRgb.NeedsRefresh) return;
+        List<string> now;
+        lock (Targets) now = Targets.OfType<OpenRgbTarget>().Select(t => t.Name).ToList();
+        var missing = Settings.KnownOpenRgb.Except(now).ToList();
+        if (missing.Count > 0 && !_openRgbHelped && OpenRgbManager.Mine)
+        {
+            if ((DateTime.Now - _started).TotalSeconds < 45) return;   // OpenRGB sucht evtl. noch
+            _openRgbHelped = true;
+            RgbSettings.Log("OpenRGB: " + string.Join(", ", missing) + " fehlt – starte OpenRGB einmal neu");
+            OpenRgb.Dispose();
+            OpenRgbManager.Stop();
+            OpenRgbManager.Start();
+            _started = DateTime.Now;
+            return;
+        }
+        // Auch nach dem Neustart nicht da: abgesteckt -> nicht weiter danach suchen
+        if (!now.ToHashSet().SetEquals(Settings.KnownOpenRgb) && (missing.Count == 0 || (DateTime.Now - _started).TotalSeconds > 45))
+        {
+            Settings.KnownOpenRgb = now;
+            Settings.Save();
+        }
+    }
+
+    /// Verbindung eines Geräts für die Anzeige
+    public (int Level, string Text) LinkState(IRgbTarget t)
+    {
+        if (!IsEnabled(t)) return (-1, "aus");
+        if (t is OpenRgbTarget && (!OpenRgb.Connected || OpenRgb.NeedsRefresh)) return (1, "verbindet neu …");
+        return Engine.Worker(t) switch
+        {
+            null => (Engine.Running ? 1 : -1, Engine.Running ? "startet …" : "bereit"),
+            { State: RgbWorker.Link.Ok } w => (0, w.Reconnects > 0 ? $"verbunden ({w.Reconnects}× neu verbunden)" : "verbunden"),
+            { State: RgbWorker.Link.Starting } => (1, "startet …"),
+            _ => (2, "antwortet nicht – wird neu verbunden"),
+        };
     }
 
     public bool IsEnabled(IRgbTarget t)
@@ -746,6 +899,8 @@ sealed class RgbService
             {
                 try { OpenRgb.Dispose(); } catch { }
                 OpenRgbManager.Stop();
+                _started = DateTime.Now;
+                _missingTries = _boardProbes = 0;
                 StartOpenRgb();   // beendet auch ein übrig gebliebenes eigenes OpenRGB
             }
             DiscoverOnce();
@@ -757,16 +912,17 @@ sealed class RgbService
         Task.Run(async () =>
         {
             OpenRgbManager.Start();
-            foreach (int s in new[] { 4, 8, 15, 30 })
+            foreach (int s in new[] { 3, 3, 4, 5, 8, 15, 20 })
             {
                 await Task.Delay(s * 1000);
+                if (_closing) return;
                 DiscoverOnce();
                 if (OpenRgb.Connected)
                 {
-                    if (Device != null && (!Settings.Custom || BoardNative))
+                    if (Device != null && (!Custom || BoardNative))
                     {
                         await Task.Delay(1500);
-                        try { Device.RefreshConfig(); if (Settings.Custom) ApplyBoardFromCustom(); else ApplyAll(); } catch { }
+                        try { Device.RefreshConfig(); if (Custom) ApplyBoardFromCustom(); else ApplyAll(); } catch { }
                     }
                     break;
                 }
@@ -776,6 +932,10 @@ sealed class RgbService
 
     public void Shutdown()
     {
+        if (_closing) return;
+        _closing = true;
+        _wake.Set();
+        try { OpenRgb.Dispose(); } catch { }
         try { OpenRgbManager.Stop(); } catch { }
         if (!Engine.Running) return;
         Engine.Stop();
@@ -960,7 +1120,7 @@ sealed class RgbService
     {
         try { UpdateOverlays(); } catch (Exception ex) { RgbSettings.Log("Warnlicht: " + ex.Message); }
         try { NollieMemoryTick(); } catch (Exception ex) { RgbSettings.Log("Nollie-Speicher: " + ex.Message); }
-        if ((Settings.Custom && !BoardNative) || Device == null || _boardAlarm) return;
+        if ((Custom && !BoardNative) || Device == null || _boardAlarm) return;
         if (_keys()?.Value(Settings.TempSource) is not float t) return;
         var col = Dim(TempColor(t), NightFactor);
         foreach (var z in Device!.Zones)
@@ -978,24 +1138,37 @@ sealed class RgbService
 // ---------------------------------------------------------------------------
 // Reiter "RGB"
 // ---------------------------------------------------------------------------
-sealed class RgbView : FlowLayoutPanel
+sealed class RgbView : PagePanel
 {
     readonly RgbService _svc;
-    readonly List<Control> _full = new();
     float K => Dpi.K(this);
     int S(float px) => (int)(px * K);
 
     public RgbView(RgbService svc)
     {
         _svc = svc;
-        AutoScroll = true;
-        BackColor = Theme.Background;
-        Padding = new Padding(S(12), S(6), S(12), S(12));
-        Resize += (_, _) => { int w = DarkMode.FullWidth(this, S(16)); foreach (var c in _full) c.Width = w; };
-        DarkMode.Use(this);
-        DarkMode.NoHorizontalScroll(this);
         _svc.TargetsChanged += OnTargetsChanged;
-        Build();
+        Refill(Build);
+        _poll.Tick += (_, _) => RefreshLinks();
+        _poll.Start();
+    }
+
+    readonly System.Windows.Forms.Timer _poll = new() { Interval = 1000 };
+    readonly List<(IRgbTarget Target, Label Text)> _links = new();
+
+    /// Verbindung je Gerät laufend anzeigen
+    void RefreshLinks()
+    {
+        if (!Visible) return;
+        foreach (var (t, l) in _links)
+        {
+            if (l.IsDisposed) continue;
+            var (level, text) = _svc.LinkState(t);
+            string s = "●  " + text;
+            if (l.Text == s) continue;
+            l.Text = s;
+            l.ForeColor = level switch { 0 => Theme.Cool, 1 => Theme.Ok, 2 => Theme.Hot, _ => Theme.Muted };
+        }
     }
 
     async void SetupOpenRgb()
@@ -1025,32 +1198,32 @@ sealed class RgbView : FlowLayoutPanel
 
     void OnTargetsChanged()
     {
-        try { if (IsHandleCreated && !IsDisposed) RebuildSoon(); } catch { }
+        // kommt aus dem Such-Thread
+        try { if (!IsDisposed && FindForm() is { IsHandleCreated: true } f) f.BeginInvoke(() => { if (!IsDisposed) RebuildSoon(); }); } catch { }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _svc.TargetsChanged -= OnTargetsChanged;
+        if (disposing) { _svc.TargetsChanged -= OnTargetsChanged; _poll.Dispose(); _debounce?.Dispose(); }
         base.Dispose(disposing);
     }
 
-    void Add(Control c)
-    {
-        _full.Add(c);
-        Controls.Add(c);
-        SetFlowBreak(c, true);
-        c.Width = DarkMode.FullWidth(this, S(16));
-    }
+    void Add(Control c) => AddFull(c);
 
     void Build()
     {
         var st = _svc.Settings;
-        Add(new SectionHeader("RGB-Beleuchtung", Color.FromArgb(244, 114, 182)) { Height = S(40), Margin = new Padding(S(6), S(14), S(6), S(4)) });
-        var top = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
-
-        // ----- Geräte -----
         List<IRgbTarget> targets;
         lock (_svc.Targets) targets = _svc.Targets.ToList();
+
+        BeginTab("Effekt");
+        if (_svc.Custom) BuildCustom(); else BuildHardware();
+
+        BeginTab("Geräte");
+        _links.Clear();
+        var top = new SettingsCard(K);
+
+        // ----- Geräte -----
         // Mainboard steht unten als eigene Zeile, ASRock über OpenRGB wird nie benutzt
         var list = targets.Where(t => t is not PolychromeTarget && !(_svc.Device != null && t is OpenRgbTarget o
             && (o.Name.Contains("ASRock") || o.Name.Contains("Polychrome")))).ToList();
@@ -1064,6 +1237,7 @@ sealed class RgbView : FlowLayoutPanel
                 if (v) st.DisabledTargets.Remove(tt.Id); else if (!st.DisabledTargets.Contains(tt.Id)) st.DisabledTargets.Add(tt.Id);
                 st.Save();
             });
+            _links.Add((t, top.SideNote("●  …")));
             // ARGB-Controller über OpenRGB: LED-Anzahl je Kanal – neue Kanäle haben oft 0 LEDs
             if (t is OpenRgbTarget ot && ot.Device.Resizable)
             {
@@ -1098,7 +1272,7 @@ sealed class RgbView : FlowLayoutPanel
         }
 
         // ----- Mainboard: folgt / aus / Software -----
-        if (_svc.Device != null && st.Custom)
+        if (_svc.Device != null && _svc.Custom)
         {
             int cur = st.BoardOff ? 1 : st.BoardHardware ? 0 : 2;
             var box = top.Combo("Mainboard-Beleuchtung:", new[]
@@ -1140,30 +1314,25 @@ sealed class RgbView : FlowLayoutPanel
         top.Buttons(("Geräte neu suchen", () => _svc.FullRescan()));
         Add(top);
 
-        if (st.Custom || _svc.Device == null) { BuildCustom(); BuildGroups(targets); }
-        if (!st.Custom && _svc.Device != null) BuildHardware();
-        BuildExtras();
-        BuildNollieMemory(targets);
+        if (_svc.Custom) BuildGroups(targets);
+        BeginTab("Warnlicht & Nacht");
+        BuildExtrasContent();
+        if (targets.OfType<NollieTarget>().FirstOrDefault() is NollieTarget nol)
+        {
+            BeginTab("Nollie-Speicher");
+            BuildNollieMemoryContent(nol);
+        }
+        BeginTab("Erweitert");
         BuildAdvanced(targets);
+        RefreshLinks();
     }
 
     /// Nollie-Speicher: Beleuchtung im Nollie ablegen (läuft beim Hochfahren und ohne Toast Temperatur)
-    void BuildNollieMemory(List<IRgbTarget> targets)
-    {
-        var nol = targets.OfType<NollieTarget>().FirstOrDefault();
-        if (nol == null) return;
-        var st = _svc.Settings;
-        var hw = st.NollieHw;
-        string sum = "Nollie-Speicher (beim Hochfahren & ohne Toast Temperatur)   ·   " +
-            (!nol.SupportsMemory ? "alte Firmware" : !hw.Enabled ? "aus" : hw.Source == 2 ? "an: Beleuchtung aus" : hw.Source == 0 ? "an: passend zu deinem Effekt" : "an: eigener Nollie-Effekt");
-        Folded(sum, st.OpenNollie, v => { st.OpenNollie = v; st.Save(); }, () => BuildNollieMemoryContent(nol));
-    }
-
     void BuildNollieMemoryContent(NollieTarget nol)
     {
         var st = _svc.Settings;
         var hw = st.NollieHw;
-        var c = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        var c = new SettingsCard(K);
         if (!nol.SupportsMemory)
         {
             c.Note("Dieser Nollie hat noch die alte Firmware. Zum Speichern einmal mit NollieRGB (nolliergb.com) auf die neue Firmware aktualisieren.", muted: false);
@@ -1262,16 +1431,11 @@ sealed class RgbView : FlowLayoutPanel
     void BuildAdvanced(List<IRgbTarget> targets)
     {
         var st = _svc.Settings;
-        var toggle = Fold.Header("Erweiterte Einstellungen (Steuerung, Rot/Grün, OpenRGB, Mainboard-Anschlüsse)", st.ShowAdvanced, K);
-        toggle.Click += (_, _) => { st.ShowAdvanced = !st.ShowAdvanced; st.Save(); RebuildSoon(); };
-        Add(toggle);
-        if (!st.ShowAdvanced) return;
-
-        var adv = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        var adv = new SettingsCard(K);
         if (_svc.Device != null)
         {
             var mb = adv.Combo("Steuerung:", new[] { "Einfache Mainboard-Effekte (nur Farbe + Tempo, laufen auch ohne Toast Temperatur)", "Eigene Effekte (alle Einstellungen)" },
-                st.Custom ? 1 : 0, i => { _svc.SetCustom(i == 1); RebuildSoon(); });
+                _svc.Custom ? 1 : 0, i => { _svc.SetCustom(i == 1); RebuildSoon(); });
             mb.Width = S(420);
         }
         adv.Note("Rot und Grün vertauscht? Häkchen beim betroffenen Gerät:", muted: false);
@@ -1285,7 +1449,7 @@ sealed class RgbView : FlowLayoutPanel
                 if (tt is PolychromeTarget && _svc.Device != null)
                 {
                     _svc.Device.SwapRgFix = v;
-                    if (!st.Custom) Task.Run(_svc.ApplyAll);
+                    if (!_svc.Custom) Task.Run(_svc.ApplyAll);
                 }
             });
         }
@@ -1305,9 +1469,9 @@ sealed class RgbView : FlowLayoutPanel
 
         if (_svc.Device is PolychromeUsb board)
         {
-            var info = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+            var info = new SettingsCard(K);
             info.Note("Mainboard: " + string.Join(" · ", board.Zones.Select(z => z.Kind == RgbZoneKind.Addressable ? $"{z.Name} ({z.LedCount} LEDs)" : z.Name)));
-            if (st.Custom && !st.BoardHardware && !st.BoardOff)
+            if (_svc.Custom && !st.BoardHardware && !st.BoardOff)
                 info.Numbers(("Farbbefehle pro Sekunde ans Mainboard (wenig = schonender)", (float)Math.Clamp(st.BoardFps, 1, 5), 1, 5, "",
                     (Action<float>)(v => { st.BoardFps = (int)v; st.Save(); })));
             info.Note("Benutzte Anschlüsse – nur wo wirklich Beleuchtung dranhängt:", muted: false);
@@ -1330,27 +1494,10 @@ sealed class RgbView : FlowLayoutPanel
         }
     }
 
-    /// Zugeklappter Bereich: Kopfzeile mit Zusammenfassung, Inhalt erst beim Aufklappen sichtbar
-    void Folded(string text, bool open, Action<bool> save, Action build)
-    {
-        var h = Fold.Header(text, open, K);
-        Add(h);
-        int start = Controls.Count;
-        build();
-        Fold.Bind(h, text, Controls.Cast<Control>().Skip(start).ToList(), open, save);
-    }
-
-    void BuildExtras()
-    {
-        var st = _svc.Settings;
-        string sum = $"Warnlicht & Nachtmodus   ·   Warnlicht {(st.WarnLight ? "an" : "aus")}, Nachtmodus {(st.NightDim ? $"{st.NightFrom}–{st.NightTo} Uhr" : "aus")}";
-        Folded(sum, st.OpenExtras, v => { st.OpenExtras = v; st.Save(); }, BuildExtrasContent);
-    }
-
     void BuildExtrasContent()
     {
         var st = _svc.Settings;
-        var c = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        var c = new SettingsCard(K);
         c.Check("Warnlicht: alles pulsiert rot, wenn es kritisch wird (Warngrenzen aus Einstellungen → Warnungen, Pumpenausfall)",
             st.WarnLight, v => { st.WarnLight = v; st.Save(); });
         c.Check("Nachtmodus: Beleuchtung nachts dimmen", st.NightDim, v => { st.NightDim = v; st.Save(); _svc.TickTemperature(force: true); });
@@ -1365,7 +1512,7 @@ sealed class RgbView : FlowLayoutPanel
     void BuildHardware()
     {
         var st = _svc.Settings;
-        var hw = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        var hw = new SettingsCard(K);
         hw.Check("Alle Anschlüsse gleich einstellen", st.Sync, v => { st.Sync = v; st.Save(); RebuildSoon(); });
         string[] sources = { "CPU", "GPU", "Hotspot", "Max" };
         hw.Combo("„Temperatur als Farbe“ nach:", new[] { "CPU", "Grafikkarte", "GPU-Hot-Spot", "Höchster Wert von CPU und GPU" },
@@ -1408,7 +1555,7 @@ sealed class RgbView : FlowLayoutPanel
             Add(new LedPreview(_svc.Engine) { Height = S(46), Margin = new Padding(S(6), S(2), S(6), S(4)) });
         }
 
-        var c = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        var c = new SettingsCard(K);
         var presetNames = new[] { "– Voreinstellung wählen –" }.Concat(CustomEffect.Presets.Select(p => p.Name)).ToArray();
         c.Combo("Voreinstellung:", presetNames, 0, i =>
         {
@@ -1447,10 +1594,10 @@ sealed class RgbView : FlowLayoutPanel
         if (fx.Type is not (EffectType.RainbowWave or EffectType.TempWave))
         {
             Add(new SectionHeader("Farben", Theme.Muted) { Height = S(30), Margin = new Padding(S(6), S(6), S(6), S(2)) });
-            Add(new ColorListEditor(fx.Colors, Save) { Margin = new Padding(S(6), S(2), S(6), S(4)) });
+            Add(new ColorListEditor(fx.Colors, Save));
         }
 
-        var p = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        var p = new SettingsCard(K);
         p.Step = 0.5m;   // fein einstellbar: Pfeile = 0,5er-Schritte, eintippen auf 0,1 genau
         bool timed = fx.Type is EffectType.Comet or EffectType.Wipe;
         if (timed) p.Numbers(("Helligkeit", fx.Brightness, 1, 100, "%", (Action<float>)(v => { fx.Brightness = v; Save(); })));
@@ -1566,15 +1713,15 @@ sealed class RgbView : FlowLayoutPanel
         var list = targets.Where(t => t is not PolychromeTarget && _svc.IsEnabled(t)).ToList();
         if (list.Sum(t => t.Segments.Length) < 2 && st.Groups.Count == 0) return;
 
-        string sum = "Kanäle: Namen & Gruppen (einzeln steuern)   ·   " + (st.Groups.Count == 0 ? "alles läuft mit dem Haupt-Effekt" : $"{st.Groups.Count} Gruppe(n)");
-        Folded(sum, st.OpenGroups, v => { st.OpenGroups = v; st.Save(); }, () => BuildGroupAssign(list));
+        BeginTab("Kanäle & Gruppen");
+        BuildGroupAssign(list);
         BuildGroupEditors(list);
     }
 
     void BuildGroupAssign(List<IRgbTarget> list)
     {
         var st = _svc.Settings;
-        var c = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        var c = new SettingsCard(K);
         c.Note("Jedem Kanal einen Namen geben (z. B. „Radiator“, „Front oben“), angeben wie viele Lüfter daran hängen, und einer Gruppe zuordnen → " +
                "jede Gruppe bekommt ihren eigenen Effekt (darunter). „Haupt-Effekt“ = nicht gruppiert.");
         string[] Options() => new[] { "Haupt-Effekt" }.Concat(st.Groups.Select(g => g.Name)).Append("+ neue Gruppe").ToArray();
@@ -1618,7 +1765,7 @@ sealed class RgbView : FlowLayoutPanel
             var fold = Fold.Header($"{g.Name}: {CustomEffect.Name(g.Effect.Type)}   ·   {members}{hint}", g.Open, K);
             Add(fold);
             int start = Controls.Count;
-            var gc = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+            var gc = new SettingsCard(K);
             var gg = g;
             var flow = gc.Combo("Ablauf:", new[] { "Jeder Kanal für sich", "Durchgehend (LED für LED, ein langer Streifen)", "Lüfter für Lüfter (nacheinander, LEDs einzeln)", "Lüfter für Lüfter (jeder Lüfter einfarbig)" },
                 g.Mode, i => { gg.Flow = i; gg.Continuous = i > 0; st.Save(); });
@@ -1665,7 +1812,7 @@ sealed class RgbView : FlowLayoutPanel
     Control BuildZone(RgbZone z, bool all)
     {
         var s = _svc.Settings.For(z.Index);
-        var card = new SettingsCard(K) { Margin = new Padding(S(6), S(2), S(6), S(4)) };
+        var card = new SettingsCard(K);
         int modeIdx = Math.Max(0, Array.FindIndex(RgbService.Modes, m => m.Mode == s.Mode));
 
         void Changed()
@@ -1696,7 +1843,7 @@ sealed class RgbView : FlowLayoutPanel
         colorBtn = card.Controls.OfType<Button>().LastOrDefault();
         if (colorBtn != null) { colorBtn.BackColor = Color.FromArgb(s.Color); colorBtn.ForeColor = Color.FromArgb(s.Color).GetBrightness() > 0.55f ? Color.Black : Color.White; }
         card.Numbers(("Geschwindigkeit", (float)s.Speed, 0, 100, "%", (Action<float>)(v => { s.Speed = (int)v; Changed(); })));
-        if (!_svc.Settings.Custom)
+        if (!_svc.Custom)
         {
             card.Note("Mainboard-Effekte kann das Mainboard nur mit Farbe und Tempo. Helligkeit, „nicht ganz aus“, " +
                       "Weichheit und die Atmen-Zeiten gibt es bei den eigenen Effekten – deine Auswahl wird übernommen:");
@@ -1755,15 +1902,14 @@ sealed class RgbView : FlowLayoutPanel
         if (a != null) Task.Run(() => { try { a(); } catch (Exception ex) { RgbSettings.Log("Fehler: " + ex.Message); } });
     }
 
-    void RebuildSoon() => BeginInvoke(() =>
+    bool _rebuild;
+    /// Neu aufbauen, mehrere Anlässe kurz hintereinander nur einmal
+    void RebuildSoon()
     {
-        SuspendLayout();
-        foreach (Control c in Controls.Cast<Control>().ToList()) c.Dispose();
-        Controls.Clear();
-        _full.Clear();
-        Build();
-        ResumeLayout();
-    });
+        if (_rebuild || !IsHandleCreated) { if (!IsHandleCreated) Refill(Build); return; }
+        _rebuild = true;
+        BeginInvoke(() => { _rebuild = false; Refill(Build); });
+    }
 }
 
 // ===========================================================================
@@ -2404,15 +2550,28 @@ sealed class EffectEngine
     public void Stop()
     {
         _run = false;
-        _thread?.Join(1500);
+        _thread?.Join(3000);
         _thread = null;
     }
 
+    readonly Dictionary<IRgbTarget, RgbWorker> _workers = new();
+    public RgbWorker? Worker(IRgbTarget t) { lock (_workers) return _workers.GetValueOrDefault(t); }
+
+    /// Feste Nummer je Abschnitt: Funken und Glut gehören zum Gerät, nicht zu seiner Position in der Liste
+    readonly Dictionary<string, int> _slots = new();
+    int Slot(string key) => _slots.TryGetValue(key, out int n) ? n : _slots[key] = 1000 + _slots.Count;
+
+    long _previewWanted;
+    /// Vorschau wird gerade angezeigt (sonst wird sie nicht berechnet)
+    public void WantPreview() => Interlocked.Exchange(ref _previewWanted, Environment.TickCount64);
+
     void Loop()
     {
-        var active = new HashSet<IRgbTarget>();
-        var fails = new Dictionary<IRgbTarget, int>();
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var pause = new SmoothPause();
+        long next = 0, lastErrorAt = 0;
+        string? lastError = null;
+        bool idle = false;
         while (_run)
         {
             long start = sw.ElapsedMilliseconds;
@@ -2421,14 +2580,16 @@ sealed class EffectEngine
                 var fx = _svc.Settings.Effect;
                 float? temp = _svc.Temperature();
                 double t = sw.Elapsed.TotalSeconds;
-                Preview = EffectRenderer.Render(fx, 999, 60, t, temp);
+                bool preview = Preview == null || start == 0 || Environment.TickCount64 - Interlocked.Read(ref _previewWanted) < 1000;
+                if (preview) Preview = EffectRenderer.Render(fx, 999, 60, t, temp);
+                bool any = preview;
 
                 List<IRgbTarget> targets;
                 lock (_svc.Targets) targets = _svc.Targets.ToList();
                 // Gruppen: Effekt je Abschnitt; „durchgehend“ = einmal über die Gesamtlänge rechnen und aufteilen
-                var groups = _svc.Settings.Groups;
-                var groupOf = new Dictionary<string, int>();
-                for (int gi = 0; gi < groups.Count; gi++) foreach (var m in groups[gi].Members) groupOf.TryAdd(m, gi);
+                var layout = _svc.Settings.Current;
+                var groups = layout.Groups;
+                var groupOf = layout.GroupOf;
                 Dictionary<int, (Color[] Strip, Dictionary<string, int> Offset)>? strips = null;
                 if (groupOf.Count > 0)
                 {
@@ -2440,8 +2601,8 @@ sealed class EffectEngine
                         for (int i = 0; i < sg.Length; i++) len[tg.SegmentKey(i)] = sg[i];
                     }
                     strips = new();
-                    var fanCount = _svc.Settings.FanCount;
-                    for (int gi = 0; gi < groups.Count; gi++)
+                    var fanCount = layout.FanCount;
+                    for (int gi = 0; gi < groups.Length; gi++)
                     {
                         int mode = groups[gi].Mode;
                         if (mode == 0) continue;
@@ -2493,13 +2654,11 @@ sealed class EffectEngine
                 for (int ti = 0; ti < targets.Count; ti++)
                 {
                     var target = targets[ti];
-                    bool on = _svc.IsEnabled(target);
-                    if (!on)
-                    {
-                        if (active.Remove(target)) { try { target.End(); } catch { } }
-                        continue;
-                    }
-                    if (active.Add(target)) { try { target.Begin(); } catch (Exception ex) { RgbSettings.Log($"{target.Name}: {ex.Message}"); } }
+                    if (!_svc.IsEnabled(target)) { Drop(target); continue; }
+                    any = true;
+                    RgbWorker? worker;
+                    lock (_workers)
+                        if (!_workers.TryGetValue(target, out worker)) _workers[target] = worker = new RgbWorker(target);
                     var segs = target.Segments;
                     var frame = new List<Color[]>(segs.Length);
                     for (int si = 0; si < segs.Length; si++)
@@ -2512,9 +2671,9 @@ sealed class EffectEngine
                                 Array.Copy(st0.Strip, o, part, 0, Math.Min(part.Length, st0.Strip.Length - o));
                                 frame.Add(part);
                             }
-                            else frame.Add(EffectRenderer.Render(groups[gi].Effect, ti * 16 + si, segs[si], t, temp));
+                            else frame.Add(EffectRenderer.Render(groups[gi].Effect, Slot(target.SegmentKey(si)), segs[si], t, temp));
                         }
-                        else frame.Add(EffectRenderer.Render(fx, ti * 16 + si, segs[si], t, temp));
+                        else frame.Add(EffectRenderer.Render(fx, Slot(target.SegmentKey(si)), segs[si], t, temp));
                     }
                     if (_svc.Alarm)
                     {
@@ -2529,24 +2688,38 @@ sealed class EffectEngine
                         foreach (var seg in frame)
                             for (int k = 0; k < seg.Length; k++) seg[k] = Color.FromArgb((int)(seg[k].R * nf), (int)(seg[k].G * nf), (int)(seg[k].B * nf));
                     }
-                    if (target is not PolychromeTarget && _svc.Settings.SwapRG.Contains(target.Id))   // Mainboard tauscht selbst (SwapRgFix)
+                    if (target is not PolychromeTarget && layout.SwapRG.Contains(target.Id))   // Mainboard tauscht selbst (SwapRgFix)
                         foreach (var seg in frame)
                             for (int k = 0; k < seg.Length; k++) seg[k] = Color.FromArgb(seg[k].G, seg[k].R, seg[k].B);
-                    if (!target.Write(frame))
-                    {
-                        fails[target] = fails.GetValueOrDefault(target) + 1;
-                        if (fails[target] == 40) RgbSettings.Log($"{target.Name}: Bilder kommen nicht an");
-                    }
-                    else fails[target] = 0;
+                    worker.Submit(frame);
                 }
                 // entfernte Geräte beenden
-                foreach (var gone in active.Where(a => !targets.Contains(a)).ToList()) active.Remove(gone);
+                List<IRgbTarget> gone;
+                lock (_workers) gone = _workers.Keys.Where(a => !targets.Contains(a)).ToList();
+                foreach (var x in gone) Drop(x);
+                idle = !any;
             }
-            catch (Exception ex) { RgbSettings.Log("Effekt: " + ex.Message); }
-            int wait = 25 - (int)(sw.ElapsedMilliseconds - start);   // ca. 40 Bilder/s: flüssiger, feinere Zwischenstufen
-            if (wait > 0) Thread.Sleep(wait);
+            catch (Exception ex)
+            {
+                // gleicher Fehler höchstens einmal pro Minute ins Protokoll (sonst 40 Zeilen pro Sekunde)
+                if (ex.Message != lastError || sw.ElapsedMilliseconds - lastErrorAt > 60000) { RgbSettings.Log("Effekt: " + ex.Message); lastErrorAt = sw.ElapsedMilliseconds; }
+                lastError = ex.Message;
+            }
+            // ca. 40 Bilder/s in gleichmäßigem Takt; ohne aktives Gerät schlafen
+            next = Math.Max(next + (idle ? 250 : 25), sw.ElapsedMilliseconds - 50);
+            pause.Wait(next - sw.ElapsedMilliseconds);
         }
-        foreach (var a in active) { try { a.End(); } catch { } }
+        List<RgbWorker> all;
+        lock (_workers) { all = _workers.Values.ToList(); _workers.Clear(); }
+        foreach (var w in all) w.Stop(0);
+        foreach (var w in all) w.Stop(500);
+    }
+
+    void Drop(IRgbTarget t)
+    {
+        RgbWorker? w;
+        lock (_workers) if (!_workers.Remove(t, out w)) return;
+        w.Stop(0);
     }
 }
 
@@ -2561,7 +2734,7 @@ sealed class LedPreview : Control
         _engine = engine;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
         BackColor = Theme.Card;
-        _timer.Tick += (_, _) => { if (Visible) Invalidate(); };
+        _timer.Tick += (_, _) => { if (Visible) { _engine.WantPreview(); Invalidate(); } };
         _timer.Start();
     }
 
@@ -2597,7 +2770,7 @@ sealed class LedPreview : Control
 }
 
 /// Farbliste: bis zu 6 Farben, anklicken zum Ändern, + / – zum Hinzufügen und Entfernen
-sealed class ColorListEditor : Panel
+sealed class ColorListEditor : CardPanel
 {
     readonly List<int> _colors;
     readonly Action _save;
@@ -2629,14 +2802,14 @@ sealed class ColorListEditor : Panel
         {
             int idx = i;
             var col = Color.FromArgb(_colors[i]);
-            var b = new Button
+            var b = new FlatBtn
             {
                 BackColor = col, FlatStyle = FlatStyle.Flat, Location = new Point(x, y), Size = new Size(sz, sz),
                 Cursor = Cursors.Hand, Text = "",
             };
             b.FlatAppearance.BorderColor = Theme.Border;
             b.FlatAppearance.BorderSize = 2;
-            new ToolTip().SetToolTip(b, $"Farbe {i + 1} – klicken zum Ändern, Rechtsklick zum Entfernen");
+            Ui.Tip(b, $"Farbe {i + 1} – klicken zum Ändern, Rechtsklick zum Entfernen");
             b.Click += (_, _) =>
             {
                 using var dlg = new ColorDialog { Color = col, FullOpen = true };
